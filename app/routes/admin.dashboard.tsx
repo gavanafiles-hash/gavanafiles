@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
@@ -32,19 +32,26 @@ export default function AdminDashboard() {
   useEffect(() => {
     let active = true;
     fetch("/api/admin/session", { credentials: "include" })
-      .then((response) => response.ok ? response.json() : null)
+      .then((response) => (response.ok ? response.json() : null))
       .then((session) => {
         if (!active) return;
         if (!session?.authenticated) navigate("/admin");
         else fetchMediaList();
       })
-      .catch(() => { if (active) navigate("/admin"); });
-    return () => { active = false; };
+      .catch(() => {
+        if (active) navigate("/admin");
+      });
+    return () => {
+      active = false;
+    };
   }, [navigate]);
 
   const handleLogout = async () => {
-    try { await fetch("/api/admin/logout", { method: "POST", credentials: "include" }); }
-    finally { navigate("/admin"); }
+    try {
+      await fetch("/api/admin/logout", { method: "POST", credentials: "include" });
+    } finally {
+      navigate("/admin");
+    }
   };
 
   const [categories, setCategories] = useState<string[]>([
@@ -53,14 +60,7 @@ export default function AdminDashboard() {
   const [newCat, setNewCat] = useState("");
 
   const [translators, setTranslators] = useState<string[]>([
-    "Rocky",
-    "Sankara",
-    "Perfect",
-    "Siniya",
-    "Sikov",
-    "Gaheza",
-    "Junior Giti",
-    "B the Great"
+    "Rocky", "Sankara", "Perfect", "Siniya", "Sikov", "Gaheza", "Junior Giti", "B the Great"
   ]);
   const [newTranslator, setNewTranslator] = useState("");
 
@@ -83,6 +83,10 @@ export default function AdminDashboard() {
   const [notification, setNotification] = useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
 
+  // Pause & Resume States
+  const [pausedIndices, setPausedIndices] = useState<number[]>([]);
+  const xhrRefs = useRef<{ [key: number]: XMLHttpRequest }>({});
+
   const fetchMediaList = async () => {
     const { data, error } = await supabase
       .from("media")
@@ -96,19 +100,18 @@ export default function AdminDashboard() {
 
   const handleTitleChange = (val: string) => {
     setFormData({ ...formData, title: val });
-
     if (!val.trim()) {
       setDuplicateWarning(null);
       return;
     }
 
     const found = mediaList.find(
-      (m) => m.title.toLowerCase().trim() === val.toLowerCase().trim()
+      (m) => m.title.toLowerCase().trim() === val.toLowerCase().trim() && m.type === formData.type
     );
 
     if (found) {
       setDuplicateWarning(
-        `⚠️ Iyi "${found.title}" (${found.type.toUpperCase()}) isanzweho! Jya muri ${found.type === 'series' ? 'Series Manager (/admin/series)' : 'Movies Manager (/admin/movies)'} kugira ngo wongeremo amavidiyo.`
+        `⚠️ Iyi "${found.title}" (${found.type.toUpperCase()}) isanzweho! Niba ukomeje, izongerwaho parts cyangwa episodes nshya kuri yo aho kuyiteraho kabiri.`
       );
     } else {
       setDuplicateWarning(null);
@@ -158,7 +161,7 @@ export default function AdminDashboard() {
 
       newStaged.push({
         name: defaultName,
-        file: file,
+        file,
         status: "pending",
         progressText: `0 MB / ${(file.size / (1024 * 1024)).toFixed(1)} MB (0%)`,
         progressPercent: 0,
@@ -179,19 +182,6 @@ export default function AdminDashboard() {
     setStagedFiles(stagedFiles.filter((_, i) => i !== index));
   };
 
-  const handleDeleteMedia = async (id: string, title: string) => {
-    if (!confirm(`Wifuza koko gusiba "${title}" burundu muri Database?`)) return;
-
-    const { error } = await supabase.from("media").delete().eq("id", id);
-    if (error) {
-      alert("❌ Habaye ikibazo mu gusiba: " + error.message);
-    } else {
-      setNotification(`🗑️ "${title}" yasibwe neza!`);
-      fetchMediaList();
-      setTimeout(() => setNotification(null), 3000);
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -200,105 +190,198 @@ export default function AdminDashboard() {
       return;
     }
 
-    setUploading(true);
-    setOverallProgress(`Tegereza gato: Amavidiyo ${stagedFiles.length} agiye koherezwa ukurikije umurongo (Sequential)...`);
+    const normalizedTitle = formData.title.toLowerCase().trim();
+    const existingMedia = mediaList.find(
+      (m) => m.title.toLowerCase().trim() === normalizedTitle && m.type === formData.type
+    );
 
-    setStagedFiles(prev => prev.map(f => ({ ...f, status: "uploading", progressPercent: 0, progressText: "Gutangira kohereza..." })));
+    if (existingMedia) {
+      const confirmAdd = window.confirm(
+        `⚠️ Iyi "${existingMedia.title}" (${existingMedia.type.toUpperCase()}) isanzwe irimo!\n\nUrifuza kongeraho izi video nshya kuri yo aho kuyiteraho kabiri?`
+      );
+      if (!confirmAdd) return;
+    }
+
+    setUploading(true);
+    setOverallProgress(`Gutangira kohereza amavidiyo ${stagedFiles.length} (2 ziri gukora icyarimwe)...`);
+
+    let createdRecordId: string | null = existingMedia ? existingMedia.id : null;
+    const publishedParts: { name: string; url: string }[] = existingMedia ? [...existingMedia.episodes_data] : [];
 
     try {
-      const uploadedParts: { name: string; url: string }[] = [];
+      const CONCURRENCY_LIMIT = 2;
+      let currentIndex = 0;
 
-      for (let i = 0; i < stagedFiles.length; i++) {
+      const uploadSingleFileWithControls = async (i: number): Promise<void> => {
         const item = stagedFiles[i];
-        
-        setOverallProgress(`Kohereza vidiyo ${i + 1} kuri ${stagedFiles.length}: ${item.name}`);
 
-        // 1. Gusaba Presigned URL muri Backend (Amasaha 24 ya timeout)
+        setStagedFiles((prev) =>
+          prev.map((f, idx) =>
+            idx === i ? { ...f, status: "uploading", progressText: "Gutegura link..." } : f
+          )
+        );
+
         const presRes = await fetch("/api/admin/upload", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          credentials: "include",
           body: JSON.stringify({
             fileName: item.file.name,
             fileType: item.file.type || "video/mp4",
           }),
         });
 
-        if (!presRes.ok) throw new Error("Gushaka Presigned URL byanze.");
+        if (!presRes.ok) throw new Error(`Gushaka Presigned URL byanze kuri ${item.name}.`);
         const presData = await presRes.json();
         const uploadUrl = presData.uploadUrl || presData.presignedUrl;
         const publicUrl = presData.publicUrl || presData.fileUrl;
 
-        if (!uploadUrl) throw new Error("Nta uploadUrl yabonetse.");
+        if (!uploadUrl) throw new Error(`Nta uploadUrl yabonetse kuri ${item.name}.`);
 
-        // 2. Direct Upload kuri R2 ukoresha XMLHttpRequest
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open("PUT", uploadUrl);
-          xhr.setRequestHeader("Content-Type", item.file.type || "video/mp4");
-          xhr.timeout = 86400000; // Amasaha 24
+        let uploadedBytes = 0;
 
-          xhr.upload.onprogress = (event) => {
-            if (event.lengthComputable) {
-              const percent = Math.round((event.loaded / event.total) * 100);
-              const loadedMb = (event.loaded / (1024 * 1024)).toFixed(1);
-              const totalMb = (event.total / (1024 * 1024)).toFixed(1);
-              
-              setStagedFiles(prev => prev.map((f, idx) => idx === i ? {
-                ...f,
-                progressPercent: percent,
-                progressText: `${loadedMb} MB / ${totalMb} MB (${percent}%)`
-              } : f));
-            }
-          };
+        while (uploadedBytes < item.file.size) {
+          while (!navigator.onLine || pausedIndices.includes(i)) {
+            await new Promise((r) => setTimeout(r, 1000));
+            setStagedFiles((prev) =>
+              prev.map((f, idx) =>
+                idx === i
+                  ? {
+                      ...f,
+                      progressText: !navigator.onLine
+                        ? "⏸️ Interineti yabuze (Waiting for network...)"
+                        : "⏸️ Iri kuri Pause (Kanda Resume kugira ngo ikomeze)",
+                    }
+                  : f
+              )
+            );
+          }
 
-          xhr.onload = () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              resolve();
+          const chunk = item.file.slice(uploadedBytes);
+
+          await new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhrRefs.current[i] = xhr;
+
+            xhr.open("PUT", uploadUrl);
+            xhr.setRequestHeader("Content-Type", item.file.type || "video/mp4");
+            xhr.setRequestHeader("Content-Range", `bytes ${uploadedBytes}-${item.file.size - 1}/${item.file.size}`);
+            xhr.timeout = 86400000;
+
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable) {
+                const currentLoaded = uploadedBytes + event.loaded;
+                const percent = Math.round((currentLoaded / item.file.size) * 100);
+                const loadedMb = (currentLoaded / (1024 * 1024)).toFixed(1);
+                const totalMb = (item.file.size / (1024 * 1024)).toFixed(1);
+
+                setStagedFiles((prev) =>
+                  prev.map((f, idx) =>
+                    idx === i
+                      ? {
+                          ...f,
+                          progressPercent: percent,
+                          progressText: `${loadedMb} MB / ${totalMb} MB (${percent}%)`,
+                        }
+                      : f
+                  )
+                );
+              }
+            };
+
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                uploadedBytes = item.file.size;
+                resolve();
+              } else {
+                reject(new Error(`R2 Upload Error: Status ${xhr.status}`));
+              }
+            };
+
+            xhr.onerror = () => {
+              reject(new Error("NetworkError"));
+            };
+
+            xhr.ontimeout = () => reject(new Error("Timeout"));
+            xhr.send(chunk);
+          }).catch((err) => {
+            if (err.message === "NetworkError" || !navigator.onLine) {
+              while (!navigator.onLine) {
+                new Promise((r) => setTimeout(r, 2000));
+              }
             } else {
-              reject(new Error(`R2 Upload Error: Status ${xhr.status}`));
+              throw err;
             }
-          };
+          });
+        }
 
-          xhr.onerror = () => reject(new Error("Network error mu gihe cyo kohereza vidiyo."));
-          xhr.ontimeout = () => reject(new Error("Upload yahagaritswe n'igihe (Timeout)."));
+        publishedParts.push({ name: item.name, url: publicUrl });
 
-          xhr.send(item.file);
+        if (!createdRecordId) {
+          const { data: insertedData, error: insertError } = await supabase
+            .from("media")
+            .insert([
+              {
+                title: formData.title.trim(),
+                type: formData.type,
+                folder_category: formData.folderCategory,
+                translator: formData.translator,
+                rating: formData.rating,
+                year: formData.year,
+                download_url: publicUrl,
+                episodes_data: [...publishedParts],
+                poster_url: formData.posterUrl.trim(),
+                trailer_url: formData.trailerUrl.trim(),
+                synopsis: formData.synopsis.trim(),
+                is_latest: true,
+                downloads_count: 0,
+              },
+            ])
+            .select("id")
+            .single();
+
+          if (insertError) throw insertError;
+          createdRecordId = insertedData.id;
+        } else {
+          const { error: updateError } = await supabase
+            .from("media")
+            .update({
+              episodes_data: [...publishedParts],
+              download_url: publicUrl,
+              is_latest: true,
+            })
+            .eq("id", createdRecordId);
+
+          if (updateError) throw updateError;
+        }
+
+        setStagedFiles((prev) =>
+          prev.map((f, idx) =>
+            idx === i
+              ? {
+                  ...f,
+                  status: "completed",
+                  progressPercent: 100,
+                  progressText: "Live kuri Website ✅",
+                }
+              : f
+          )
+        );
+      };
+
+      const workers = Array(Math.min(CONCURRENCY_LIMIT, stagedFiles.length))
+        .fill(null)
+        .map(async () => {
+          while (currentIndex < stagedFiles.length) {
+            const currentIdx = currentIndex++;
+            setOverallProgress(`Kohereza amavidiyo (2 ziri gukora icyarimwe)...`);
+            await uploadSingleFileWithControls(currentIdx);
+          }
         });
 
-        setStagedFiles(prev => prev.map((f, idx) => idx === i ? {
-          ...f,
-          status: "completed",
-          progressPercent: 100,
-          progressText: "Complete ✅ (100%)"
-        } : f));
+      await Promise.all(workers);
 
-        uploadedParts.push({ name: item.name, url: publicUrl });
-      }
-
-      setOverallProgress("Amavidiyo yose yoherejwe neza! Kubika amakuru muri Supabase Database...");
-
-      const { error } = await supabase.from("media").insert([
-        {
-          title: formData.title,
-          type: formData.type,
-          folder_category: formData.folderCategory,
-          translator: formData.translator,
-          rating: formData.rating,
-          year: formData.year,
-          download_url: uploadedParts[0]?.url || "",
-          episodes_data: uploadedParts,
-          poster_url: formData.posterUrl,
-          trailer_url: formData.trailerUrl,
-          synopsis: formData.synopsis,
-          is_latest: true,
-          downloads_count: 0,
-        },
-      ]);
-
-      if (error) throw error;
-
-      setNotification(`🎉 "${formData.title}" hamwe n'amavidiyo yayo yose byoherejwe kandi byabitswe neza!`);
-      
+      setNotification(`🎉 "${formData.title}" yoherejwe neza kuri website!`);
       setFormData({
         title: "",
         type: "movie",
@@ -320,44 +403,44 @@ export default function AdminDashboard() {
     } catch (err: any) {
       console.error(err);
       alert("❌ Habaye ikibazo: " + (err.message || "Unknown error"));
-      setStagedFiles(prev => prev.map(f => f.status === "uploading" ? { ...f, status: "error", progressText: "Byanze" } : f));
       setUploading(false);
       setOverallProgress("");
+      fetchMediaList();
     }
   };
 
   return (
     <AdminShell active="dashboard">
-      <div className="space-y-7">
-        
-        {/* Header */}
-        <div className="bg-white border border-slate-200 p-6 rounded-2xl flex flex-col sm:flex-row justify-between items-center gap-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 bg-indigo-600 rounded-2xl flex items-center justify-center text-white font-black text-xl shadow-md">
+      <div className="space-y-7 text-slate-900">
+        <div className="bg-white border border-slate-200/90 p-6 rounded-2xl flex flex-col sm:flex-row justify-between items-center gap-4 shadow-sm">
+          <div className="flex items-center gap-3.5">
+            <div className="w-12 h-12 bg-indigo-600 rounded-2xl flex items-center justify-center text-white font-black text-xl shadow-md shadow-indigo-200">
               R
             </div>
             <div>
-              <h1 className="text-xl font-black text-slate-900">RebaNova Admin Control Center</h1>
-              <p className="text-xs text-slate-500 font-semibold">Smart Duplicate Detection & CMS ⚡</p>
+              <h1 className="text-xl font-black text-slate-900">RebaNova Upload & Control Center</h1>
+              <p className="text-xs text-slate-500 font-semibold">
+                Real-Time Auto-Publish & Concurrent Upload Queue (2-Videos) ⚡
+              </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => navigate("/admin/series")}
-              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
-            >
-              📁 Series Manager ↗
-            </button>
-            <button
               onClick={() => navigate("/admin/movies")}
-              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
+              className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer"
             >
               🎥 Movies Manager ↗
             </button>
             <button
+              onClick={() => navigate("/admin/series")}
+              className="bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer"
+            >
+              📺 Series Manager ↗
+            </button>
+            <button
               onClick={handleLogout}
-              className="bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
+              className="bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 text-xs font-bold px-4 py-2.5 rounded-xl transition cursor-pointer"
             >
               Logout ⎋
             </button>
@@ -365,63 +448,77 @@ export default function AdminDashboard() {
         </div>
 
         {notification && (
-          <div role="status" className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+          <div
+            role="status"
+            className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-sm"
+          >
             {notification}
           </div>
         )}
 
-        {/* Overview Stats */}
-        <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Library overview">
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)] sm:p-5">
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-400">Total library</p>
-            <p className="mt-2 text-2xl font-black tracking-tight text-slate-900">{mediaList.length}</p>
-            <p className="mt-1 text-[10px] font-medium text-slate-400">All media items</p>
+        <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Total Library</p>
+            <p className="mt-2 text-2xl font-black text-slate-900">{mediaList.length}</p>
           </div>
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)] sm:p-5">
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-400">Movies</p>
-            <p className="mt-2 text-2xl font-black tracking-tight text-indigo-600">{mediaList.filter((item) => item.type === "movie").length}</p>
-            <p className="mt-1 text-[10px] font-medium text-slate-400">Film folders</p>
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Movies</p>
+            <p className="mt-2 text-2xl font-black text-indigo-600">{mediaList.filter((i) => i.type === "movie").length}</p>
           </div>
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)] sm:p-5">
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-400">Series</p>
-            <p className="mt-2 text-2xl font-black tracking-tight text-violet-600">{mediaList.filter((item) => item.type === "series").length}</p>
-            <p className="mt-1 text-[10px] font-medium text-slate-400">Series folders</p>
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Series</p>
+            <p className="mt-2 text-2xl font-black text-violet-600">{mediaList.filter((i) => i.type === "series").length}</p>
           </div>
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)] sm:p-5">
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-slate-400">Downloads</p>
-            <p className="mt-2 text-2xl font-black tracking-tight text-emerald-600">{mediaList.reduce((sum, item) => sum + (Number(item.downloads_count) || 0), 0).toLocaleString()}</p>
-            <p className="mt-1 text-[10px] font-medium text-slate-400">Total recorded downloads</p>
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Downloads</p>
+            <p className="mt-2 text-2xl font-black text-emerald-600">
+              {mediaList.reduce((sum, item) => sum + (Number(item.downloads_count) || 0), 0).toLocaleString()}
+            </p>
           </div>
         </section>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          
-          {/* Form Section */}
-          <div className="lg:col-span-2 bg-white border border-slate-200 p-6 sm:p-8 rounded-2xl space-y-6 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
-            <div className="border-b border-slate-100 pb-4">
+          <div className="lg:col-span-2 bg-white border border-slate-200/80 p-6 sm:p-8 rounded-2xl space-y-6 shadow-sm">
+            <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
                 <span>🚀</span> Shyiramo Filime cyangwa Series Nshya
               </h2>
+              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                ⚡ Auto-Publish Real-Time
+              </span>
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-5">
-              
               <div className="grid grid-cols-2 gap-4">
                 <button
                   type="button"
                   disabled={uploading}
-                  onClick={() => { setFormData({ ...formData, type: "movie" }); setStagedFiles([]); }}
-                  className={`p-3.5 rounded-2xl font-black text-xs border cursor-pointer transition shadow-[0_8px_28px_rgba(15,23,42,0.045)] ${formData.type === "movie" ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"}`}
+                  onClick={() => {
+                    setFormData({ ...formData, type: "movie" });
+                    setStagedFiles([]);
+                  }}
+                  className={`p-3.5 rounded-2xl font-black text-xs border cursor-pointer transition ${
+                    formData.type === "movie"
+                      ? "bg-indigo-600 text-white border-indigo-600 shadow-md"
+                      : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                  }`}
                 >
-                  🎥 Movie (Parts: A, B, C...)
+                  🎥 Movie (Parts)
                 </button>
                 <button
                   type="button"
                   disabled={uploading}
-                  onClick={() => { setFormData({ ...formData, type: "series" }); setStagedFiles([]); }}
-                  className={`p-3.5 rounded-2xl font-black text-xs border cursor-pointer transition shadow-[0_8px_28px_rgba(15,23,42,0.045)] ${formData.type === "series" ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"}`}
+                  onClick={() => {
+                    setFormData({ ...formData, type: "series" });
+                    setStagedFiles([]);
+                  }}
+                  className={`p-3.5 rounded-2xl font-black text-xs border cursor-pointer transition ${
+                    formData.type === "series"
+                      ? "bg-violet-600 text-white border-violet-600 shadow-md"
+                      : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                  }`}
                 >
-                  📺 Series (Episodes: EP 1, 2...)
+                  📺 Series (Episodes)
                 </button>
               </div>
 
@@ -432,13 +529,13 @@ export default function AdminDashboard() {
                     type="text"
                     required
                     disabled={uploading}
-                    placeholder="Urugero: Prison Break cyangwa Avatar 3"
+                    placeholder="Urugero: Avatar 3 cyangwa Prison Break"
                     value={formData.title}
                     onChange={(e) => handleTitleChange(e.target.value)}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                   {duplicateWarning && (
-                    <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs p-3 rounded-xl font-bold mt-2 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+                    <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs p-3 rounded-xl font-bold mt-2">
                       {duplicateWarning}
                     </div>
                   )}
@@ -450,7 +547,7 @@ export default function AdminDashboard() {
                     disabled={uploading}
                     value={formData.year}
                     onChange={(e) => setFormData({ ...formData, year: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                 </div>
               </div>
@@ -462,9 +559,13 @@ export default function AdminDashboard() {
                     value={formData.folderCategory}
                     disabled={uploading}
                     onChange={(e) => setFormData({ ...formData, folderCategory: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
-                    {categories.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
+                    {categories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -474,15 +575,18 @@ export default function AdminDashboard() {
                     value={formData.translator}
                     disabled={uploading}
                     onChange={(e) => setFormData({ ...formData, translator: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
-                    {translators.map((t) => <option key={t} value={t}>{t}</option>)}
+                    {translators.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
 
-              {/* DRAG & DROP & MULTI-SELECT UPLOAD CONTAINER */}
-              <div className="bg-[#F8FAFC] border-2 border-dashed border-slate-300 hover:border-indigo-500 p-6 rounded-2xl space-y-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition text-center relative group">
+              <div className="bg-slate-50 border-2 border-dashed border-slate-300 hover:border-indigo-500 p-6 rounded-2xl space-y-4 transition text-center relative group">
                 <input
                   type="file"
                   accept="video/*"
@@ -492,49 +596,41 @@ export default function AdminDashboard() {
                   className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
                 />
 
-                <div className="flex flex-col items-center justify-center space-y-3 py-4">
-                  <div className="w-14 h-14 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center text-2xl shadow-inner group-hover:scale-105 transition">
+                <div className="flex flex-col items-center justify-center space-y-2 py-3">
+                  <div className="w-12 h-12 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center text-xl shadow-inner group-hover:scale-105 transition">
                     📂
                   </div>
-                  <div>
-                    <div className="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-black text-xs px-5 py-3 rounded-xl shadow-md transition cursor-pointer">
-                      <span>📄 Choose Files</span>
-                      <span className="text-indigo-200">▼</span>
-                    </div>
-                    <p className="text-xs text-slate-500 font-bold mt-2">
-                      Cyangwa kurura (Drag & Drop) amavidiyo hano kugira ngo uyashyire mu murongo.
-                    </p>
+                  <div className="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-black text-xs px-5 py-2.5 rounded-xl shadow transition cursor-pointer">
+                    <span>Hitamo Amavidiyo (Select Files)</span>
                   </div>
-                  <p className="text-[10px] text-slate-400 font-semibold">
-                    Max file size 1GB. Ushobora guhitamo amavidiyo menshi ({formData.type === "movie" ? "Parts" : "Episodes"}) icyarimwe.
-                  </p>
+                  <p className="text-xs text-slate-500 font-bold">Cyangwa kurura (Drag & Drop) amavidiyo hano.</p>
                 </div>
 
                 {stagedFiles.length > 0 && (
-                  <div className="space-y-3 max-h-80 overflow-y-auto pr-1 text-left pt-2 border-t border-slate-200 z-20 relative">
+                  <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 text-left pt-2 border-t border-slate-200 z-20 relative">
                     <div className="flex justify-between items-center text-xs font-bold text-slate-700 px-1">
                       <span>Amavidiyo yatoranyijwe ({stagedFiles.length}):</span>
-                      <span className="text-indigo-600">Wabihindura amazina munsi</span>
                     </div>
 
                     {stagedFiles.map((item, index) => (
-                      <div key={index} className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+                      <div key={index} className="bg-white p-3 rounded-xl border border-slate-200 space-y-1.5 shadow-sm">
                         <div className="flex items-center gap-2">
                           <input
                             type="text"
                             value={item.name}
                             disabled={uploading}
                             onChange={(e) => handleUpdateFileName(index, e.target.value)}
-                            className="w-28 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
+                            className="w-24 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-800"
                           />
-                          <span className="text-xs text-slate-600 truncate flex-1 font-medium">
-                            📄 {item.file.name}
-                          </span>
+                          <span className="text-xs text-slate-600 truncate flex-1 font-medium">{item.file.name}</span>
                           {!uploading && (
                             <button
                               type="button"
-                              onClick={(ev) => { ev.stopPropagation(); handleRemoveStagedFile(index); }}
-                              className="text-rose-500 hover:text-rose-700 text-xs font-bold px-2 py-1 cursor-pointer"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                handleRemoveStagedFile(index);
+                              }}
+                              className="text-rose-500 font-bold text-xs px-2 py-1 cursor-pointer"
                             >
                               ✕
                             </button>
@@ -542,20 +638,41 @@ export default function AdminDashboard() {
                         </div>
 
                         <div className="flex justify-between items-center text-[11px] font-bold">
-                          <span className={item.status === "completed" ? "text-emerald-600 font-black" : "text-indigo-600"}>
+                          <span className={item.status === "completed" ? "text-emerald-600" : "text-indigo-600"}>
                             {item.progressText}
                           </span>
-                          <span className="text-slate-500 uppercase text-[9px] bg-slate-100 px-2.5 py-0.5 rounded-md border border-slate-200 font-bold">
+                          <span className="uppercase text-[9px] px-2 py-0.5 rounded border bg-slate-100 text-slate-600">
                             {item.status}
                           </span>
                         </div>
 
-                        <div className="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden border border-slate-200">
+                        <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden border">
                           <div
-                            className={`h-full transition-all duration-300 ${item.status === "completed" ? "bg-emerald-500" : "bg-indigo-600 animate-pulse"}`}
+                            className={`h-full transition-all ${
+                              item.status === "completed" ? "bg-emerald-500" : "bg-indigo-600"
+                            }`}
                             style={{ width: `${item.progressPercent}%` }}
                           ></div>
                         </div>
+
+                        {item.status === "uploading" && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (pausedIndices.includes(index)) {
+                                  setPausedIndices(pausedIndices.filter((i) => i !== index));
+                                } else {
+                                  setPausedIndices([...pausedIndices, index]);
+                                  if (xhrRefs.current[index]) xhrRefs.current[index].abort();
+                                }
+                              }}
+                              className="bg-amber-100 hover:bg-amber-200 text-amber-800 text-[10px] font-extrabold px-3 py-1 rounded-lg cursor-pointer"
+                            >
+                              {pausedIndices.includes(index) ? "▶️ Resume" : "⏸️ Pause"}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -571,7 +688,7 @@ export default function AdminDashboard() {
                     placeholder="https://..."
                     value={formData.posterUrl}
                     onChange={(e) => setFormData({ ...formData, posterUrl: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -582,61 +699,58 @@ export default function AdminDashboard() {
                     placeholder="https://youtube.com/watch?v=..."
                     value={formData.trailerUrl}
                     onChange={(e) => setFormData({ ...formData, trailerUrl: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500 focus:bg-white focus:ring-4 focus:ring-indigo-500/10 shadow-[0_8px_28px_rgba(15,23,42,0.045)] transition"
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                 </div>
               </div>
 
               {uploading && (
-                <div className="bg-indigo-50 border border-indigo-200 p-4 rounded-2xl text-center space-y-1 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+                <div className="bg-indigo-50 border border-indigo-200 p-4 rounded-2xl text-center space-y-1">
                   <p className="text-xs font-black text-indigo-700 animate-pulse">{overallProgress}</p>
-                  <p className="text-[10px] text-slate-500 font-semibold">Ntugafunge urubuga kugeza igihe byose birangiriye!</p>
                 </div>
               )}
 
               <button
                 type="submit"
                 disabled={uploading || stagedFiles.length === 0}
-                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-black text-sm py-4 rounded-2xl shadow-md transition cursor-pointer mt-2 disabled:opacity-50"
+                className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-black text-sm py-4 rounded-2xl shadow-lg shadow-indigo-200 transition cursor-pointer disabled:opacity-50"
               >
                 {uploading ? "Biri koherezwa..." : `💾 OHEREZA ${stagedFiles.length} VIDEOS`}
               </button>
             </form>
           </div>
 
-          {/* Sidebar Tools */}
           <div className="space-y-6">
-            
-            <div className="bg-white border border-slate-200 p-6 rounded-2xl space-y-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+            <div className="bg-white border border-slate-200/80 p-6 rounded-2xl space-y-4 shadow-sm">
               <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
-                <span>📁</span> Kora Folder Nshya
+                <span>📁</span> Kora Category Nshya
               </h3>
               <div className="flex gap-2">
                 <input
                   type="text"
-                  placeholder="Izina rya folder..."
+                  placeholder="Izina rya category..."
                   value={newCat}
                   onChange={(e) => setNewCat(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 shadow-[0_8px_28px_rgba(15,23,42,0.045)] focus:outline-none focus:border-indigo-600"
+                  className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
                 />
                 <button
                   type="button"
                   onClick={handleAddCategory}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2.5 rounded-xl cursor-pointer shrink-0 shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2 rounded-xl cursor-pointer shrink-0"
                 >
                   + Add
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {categories.map((c) => (
-                  <span key={c} className="text-[11px] font-bold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-1.5 rounded-xl shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+                  <span key={c} className="text-[11px] font-bold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-1.5 rounded-xl">
                     {c}
                   </span>
                 ))}
               </div>
             </div>
 
-            <div className="bg-white border border-slate-200 p-6 rounded-2xl space-y-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
+            <div className="bg-white border border-slate-200/80 p-6 rounded-2xl space-y-4 shadow-sm">
               <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
                 <span>🎙️</span> Ongeraho Umusobanuzi
               </h3>
@@ -646,89 +760,26 @@ export default function AdminDashboard() {
                   placeholder="Izina ry'umusobanuzi..."
                   value={newTranslator}
                   onChange={(e) => setNewTranslator(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 shadow-[0_8px_28px_rgba(15,23,42,0.045)] focus:outline-none focus:border-indigo-600"
+                  className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
                 />
                 <button
                   type="button"
                   onClick={handleAddTranslator}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2.5 rounded-xl cursor-pointer shrink-0 shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
+                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2 rounded-xl cursor-pointer shrink-0"
                 >
                   + Add
                 </button>
               </div>
-              <div className="flex flex-col gap-2 pt-1">
+              <div className="flex flex-col gap-2 pt-1 max-h-48 overflow-y-auto">
                 {translators.map((t) => (
-                  <span key={t} className="text-[11px] font-semibold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-2 rounded-xl shadow-[0_8px_28px_rgba(15,23,42,0.045)] truncate">
+                  <span key={t} className="text-[11px] font-semibold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-2 rounded-xl">
                     {t}
                   </span>
                 ))}
               </div>
             </div>
-
-          </div>
-
-        </div>
-
-        {/* Analytics & Delete Table Section */}
-        <div className="bg-white border border-slate-200 p-6 sm:p-8 rounded-2xl space-y-4 shadow-[0_8px_28px_rgba(15,23,42,0.045)]">
-          <div className="flex justify-between items-center">
-            <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
-              <span>📊</span> Urutonde rw'Amavidiyo n'Abakoze Download (Analytics Dashboard)
-            </h3>
-            <span className="text-xs font-black text-indigo-700 bg-indigo-50 px-3.5 py-1.5 rounded-full border border-indigo-200">
-              Total: {mediaList.length} Items
-            </span>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs text-slate-700">
-              <thead className="bg-slate-50 text-slate-600 uppercase font-black text-[10px] tracking-wider">
-                <tr>
-                  <th className="p-3.5 rounded-l-xl">Izina rya Filime / Series</th>
-                  <th className="p-3.5">Ubwoko</th>
-                  <th className="p-3.5">Category</th>
-                  <th className="p-3.5">Umusobanuzi</th>
-                  <th className="p-3.5 text-center">Episodes Zihari</th>
-                  <th className="p-3.5 text-center">Downloads 📥</th>
-                  <th className="p-3.5 rounded-r-xl text-center">Ibikorwa (Action)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-medium">
-                {mediaList.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="text-center py-8 text-slate-400 font-semibold">
-                      Nta filime cyangwa series irashyirwa muri database.
-                    </td>
-                  </tr>
-                ) : (
-                  mediaList.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition">
-                      <td className="p-3.5 font-bold text-slate-900">{item.title}</td>
-                      <td className="p-3.5 uppercase font-bold text-[10px]">
-                        <span className={`px-2.5 py-1 rounded-md ${item.type === 'movie' ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'bg-amber-50 text-amber-700 border border-amber-200'}`}>
-                          {item.type}
-                        </span>
-                      </td>
-                      <td className="p-3.5 font-semibold">{item.folder_category}</td>
-                      <td className="p-3.5 text-slate-500 font-semibold">{item.translator}</td>
-                      <td className="p-3.5 text-center font-bold text-indigo-600">{item.episodes_data?.length || 1} EPs</td>
-                      <td className="p-3.5 text-center font-black text-emerald-600 text-sm">{item.downloads_count || 0}</td>
-                      <td className="p-3.5 text-center">
-                        <button
-                          onClick={() => handleDeleteMedia(item.id, item.title)}
-                          className="bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold px-3 py-1.5 rounded-xl border border-rose-200 transition cursor-pointer text-[11px] shadow-[0_8px_28px_rgba(15,23,42,0.045)]"
-                        >
-                          Delete 🗑️
-                        </button>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
           </div>
         </div>
-
       </div>
     </AdminShell>
   );
