@@ -3,9 +3,15 @@ import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
 
-const SUPABASE_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// 1. PROJECT YA KERA (Gusoma gusa)
+const SUPABASE_OLD_URL = "https://erlodtwgrvzugzjdakfq.supabase.co";
+const SUPABASE_OLD_KEY = "sb_publishable_GBQqAF7dV4FukTFqKzkXdA_x3QX93sy";
+export const supabaseOld = createClient(SUPABASE_OLD_URL, SUPABASE_OLD_KEY);
+
+// 2. PROJECT NSHYA (Gusoma no kwandikaho / Upload)
+const SUPABASE_NEW_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
+const SUPABASE_NEW_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
+export const supabaseNew = createClient(SUPABASE_NEW_URL, SUPABASE_NEW_KEY);
 
 interface StagedFile {
   name: string;
@@ -83,19 +89,19 @@ export default function AdminDashboard() {
   const [notification, setNotification] = useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
 
-  // Pause & Resume States
   const [pausedIndices, setPausedIndices] = useState<number[]>([]);
   const xhrRefs = useRef<{ [key: number]: XMLHttpRequest }>({});
 
+  // Kurura amakuru muri za databases zombi kugira ngo zose zigaragare muri admin
   const fetchMediaList = async () => {
-    const { data, error } = await supabase
-      .from("media")
-      .select("*")
-      .order("created_at", { ascending: false });
+    const [oldRes, newRes] = await Promise.all([
+      supabaseOld.from("media").select("*").order("created_at", { ascending: false }),
+      supabaseNew.from("media").select("*").order("created_at", { ascending: false }),
+    ]);
 
-    if (!error && data) {
-      setMediaList(data);
-    }
+    const combined = [...(newRes.data || []), ...(oldRes.data || [])];
+    const unique = Array.from(new Map(combined.map((item) => [item.id, item])).values()) as MediaItem[];
+    setMediaList(unique);
   };
 
   const handleTitleChange = (val: string) => {
@@ -298,10 +304,7 @@ export default function AdminDashboard() {
               }
             };
 
-            xhr.onerror = () => {
-              reject(new Error("NetworkError"));
-            };
-
+            xhr.onerror = () => reject(new Error("NetworkError"));
             xhr.ontimeout = () => reject(new Error("Timeout"));
             xhr.send(chunk);
           }).catch((err) => {
@@ -317,33 +320,34 @@ export default function AdminDashboard() {
 
         publishedParts.push({ name: item.name, url: publicUrl });
 
+        const payload = {
+          title: formData.title.trim(),
+          type: formData.type,
+          folder_category: formData.folderCategory,
+          translator: formData.translator,
+          rating: formData.rating,
+          year: formData.year,
+          download_url: publicUrl,
+          episodes_data: [...publishedParts],
+          poster_url: formData.posterUrl.trim(),
+          trailer_url: formData.trailerUrl.trim(),
+          synopsis: formData.synopsis.trim(),
+          is_latest: true,
+          downloads_count: 0,
+        };
+
+        // UBURU BWO KUBIKA: BIJYENGA KURI NEW SUPABASE GUSA
         if (!createdRecordId) {
-          const { data: insertedData, error: insertError } = await supabase
+          const { data: insertedData, error: insertError } = await supabaseNew
             .from("media")
-            .insert([
-              {
-                title: formData.title.trim(),
-                type: formData.type,
-                folder_category: formData.folderCategory,
-                translator: formData.translator,
-                rating: formData.rating,
-                year: formData.year,
-                download_url: publicUrl,
-                episodes_data: [...publishedParts],
-                poster_url: formData.posterUrl.trim(),
-                trailer_url: formData.trailerUrl.trim(),
-                synopsis: formData.synopsis.trim(),
-                is_latest: true,
-                downloads_count: 0,
-              },
-            ])
+            .insert([payload])
             .select("id")
             .single();
 
           if (insertError) throw insertError;
           createdRecordId = insertedData.id;
         } else {
-          const { error: updateError } = await supabase
+          const { error: updateError } = await supabaseNew
             .from("media")
             .update({
               episodes_data: [...publishedParts],
@@ -381,7 +385,7 @@ export default function AdminDashboard() {
 
       await Promise.all(workers);
 
-      setNotification(`🎉 "${formData.title}" yoherejwe neza kuri website!`);
+      setNotification(`🎉 "${formData.title}" yoherejwe neza kuri New Supabase!`);
       setFormData({
         title: "",
         type: "movie",
@@ -420,7 +424,7 @@ export default function AdminDashboard() {
             <div>
               <h1 className="text-xl font-black text-slate-900">RebaNova Upload & Control Center</h1>
               <p className="text-xs text-slate-500 font-semibold">
-                Real-Time Auto-Publish & Concurrent Upload Queue (2-Videos) ⚡
+                Displaying Old & New DB • Uploads go to New Supabase 🚀
               </p>
             </div>
           </div>
@@ -448,10 +452,7 @@ export default function AdminDashboard() {
         </div>
 
         {notification && (
-          <div
-            role="status"
-            className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-sm"
-          >
+          <div role="status" className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-sm">
             {notification}
           </div>
         )}
@@ -481,7 +482,7 @@ export default function AdminDashboard() {
           <div className="lg:col-span-2 bg-white border border-slate-200/80 p-6 sm:p-8 rounded-2xl space-y-6 shadow-sm">
             <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                <span>🚀</span> Shyiramo Filime cyangwa Series Nshya
+                <span>🚀</span> Shyiramo Filime cyangwa Series Nshya (New Supabase)
               </h2>
               <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
                 ⚡ Auto-Publish Real-Time
@@ -715,7 +716,7 @@ export default function AdminDashboard() {
                 disabled={uploading || stagedFiles.length === 0}
                 className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-black text-sm py-4 rounded-2xl shadow-lg shadow-indigo-200 transition cursor-pointer disabled:opacity-50"
               >
-                {uploading ? "Biri koherezwa..." : `💾 OHEREZA ${stagedFiles.length} VIDEOS`}
+                {uploading ? "Biri koherezwa..." : `💾 OHEREZA ${stagedFiles.length} VIDEOS KURI NEW SUPABASE`}
               </button>
             </form>
           </div>

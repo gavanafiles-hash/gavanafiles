@@ -3,9 +3,15 @@ import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
 
-const SUPABASE_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// 1. PROJECT YA KERA (Gusoma gusa)
+const SUPABASE_OLD_URL = "https://erlodtwgrvzugzjdakfq.supabase.co";
+const SUPABASE_OLD_KEY = "sb_publishable_GBQqAF7dV4FukTFqKzkXdA_x3QX93sy";
+export const supabaseOld = createClient(SUPABASE_OLD_URL, SUPABASE_OLD_KEY);
+
+// 2. PROJECT NSHYA (Gusoma, Guhindura, no Gusiba)
+const SUPABASE_NEW_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
+const SUPABASE_NEW_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
+export const supabaseNew = createClient(SUPABASE_NEW_URL, SUPABASE_NEW_KEY);
 
 interface StagedFile {
   name: string;
@@ -70,25 +76,24 @@ export default function AdminSeriesManager() {
   const [notification, setNotification] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Pause & Resume States
   const [pausedIndices, setPausedIndices] = useState<number[]>([]);
   const xhrRefs = useRef<{ [key: number]: XMLHttpRequest }>({});
 
   const fetchSeriesList = async () => {
-    const { data, error } = await supabase
-      .from("media")
-      .select("*")
-      .eq("type", "series")
-      .order("created_at", { ascending: false });
+    const [oldRes, newRes] = await Promise.all([
+      supabaseOld.from("media").select("*").eq("type", "series").order("created_at", { ascending: false }),
+      supabaseNew.from("media").select("*").eq("type", "series").order("created_at", { ascending: false }),
+    ]);
 
-    if (!error && data) {
-      setSeriesList(data);
-      if (selectedSeries) {
-        const updatedCurrent = data.find((s) => s.id === selectedSeries.id);
-        if (updatedCurrent) {
-          setSelectedSeries(updatedCurrent);
-          setEditableEpisodes(updatedCurrent.episodes_data || []);
-        }
+    const combined = [...(newRes.data || []), ...(oldRes.data || [])];
+    const unique = Array.from(new Map(combined.map((item) => [item.id, item])).values()) as SeriesItem[];
+    setSeriesList(unique);
+
+    if (selectedSeries) {
+      const updatedCurrent = unique.find((s) => s.id === selectedSeries.id);
+      if (updatedCurrent) {
+        setSelectedSeries(updatedCurrent);
+        setEditableEpisodes(updatedCurrent.episodes_data || []);
       }
     }
   };
@@ -145,27 +150,45 @@ export default function AdminSeriesManager() {
     }
 
     setSavingMeta(true);
-    const { error } = await supabase
-      .from("media")
-      .update({
-        title: editTitle.trim(),
-        folder_category: editCategory.trim(),
-        translator: editTranslator.trim(),
-        year: editYear.trim(),
-        poster_url: editPoster.trim(),
-        trailer_url: editTrailer.trim(),
-        synopsis: editSynopsis.trim(),
-        episodes_data: editableEpisodes,
-        download_url: editableEpisodes[editableEpisodes.length - 1]?.url || editableEpisodes[0]?.url || "",
-      })
-      .eq("id", selectedSeries.id);
+    const updatePayload = {
+      title: editTitle.trim(),
+      folder_category: editCategory.trim(),
+      translator: editTranslator.trim(),
+      year: editYear.trim(),
+      poster_url: editPoster.trim(),
+      trailer_url: editTrailer.trim(),
+      synopsis: editSynopsis.trim(),
+      episodes_data: editableEpisodes,
+      download_url: editableEpisodes[editableEpisodes.length - 1]?.url || editableEpisodes[0]?.url || "",
+    };
+
+    // Niba iyi series yari iya Old Database (id yayo itari muri New), tuyikorera uburyo bwo kuyimuriira cyangwa kuyibyaza muri New Supabase (upsert/insert) cyangwa tukayivugurura niba isanzwe muri New Supabase.
+    // Hano dukoresha upsert cyangwa update ukurikije niba yari isanzwe muri New.
+    let error = null;
+    
+    // Reba niba isanzwe muri New Supabase
+    const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", selectedSeries.id).single();
+
+    if (existingNew) {
+      const res = await supabaseNew.from("media").update(updatePayload).eq("id", selectedSeries.id);
+      error = res.error;
+    } else {
+      // Niba yari iya Old DB kandi igiye kuvugururwa cyangwa kongerwaho, tuyandika muri New Supabase nka record nshya (cyangwa tuyihuza)
+      const { error: insError } = await supabaseNew.from("media").insert([{
+        ...updatePayload,
+        type: "series",
+        downloads_count: selectedSeries.downloads_count || 0,
+        is_latest: true
+      }]);
+      error = insError;
+    }
 
     setSavingMeta(false);
 
     if (error) {
       alert("❌ Habaye ikibazo mu kuvugurura: " + error.message);
     } else {
-      setNotification(`✅ Series "${editTitle}" yavuguruwe neza!`);
+      setNotification(`✅ Series "${editTitle}" yavuguruwe neza muri New Supabase!`);
       await fetchSeriesList();
       closeModal();
       setTimeout(() => setNotification(null), 3500);
@@ -175,11 +198,11 @@ export default function AdminSeriesManager() {
   const handleDeleteSeries = async (series: SeriesItem) => {
     if (!confirm(`Wifuza koko gusiba folder ya Series "${series.title}" burundu?`)) return;
 
-    const { error } = await supabase.from("media").delete().eq("id", series.id);
+    const { error } = await supabaseNew.from("media").delete().eq("id", series.id);
     if (error) {
       alert("❌ Habaye ikibazo mu gusiba: " + error.message);
     } else {
-      setNotification(`🗑️ Series "${series.title}" yasibwe burundu!`);
+      setNotification(`🗑️ Series "${series.title}" yasibwe!`);
       if (openedSeriesId === series.id) setOpenedSeriesId(null);
       if (selectedSeries?.id === series.id) closeModal();
       fetchSeriesList();
@@ -193,13 +216,34 @@ export default function AdminSeriesManager() {
     if (!confirm(`Wifuza gusiba "${epToDelete.name}" muri "${series.title}"?`)) return;
 
     const updated = series.episodes_data.filter((_, i) => i !== originalIndex);
-    const { error } = await supabase
-      .from("media")
-      .update({
+    
+    // Niba ari iya old DB, twemeza ko igiye muri New Supabase igihe ihinduwe
+    const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", series.id).single();
+
+    let error = null;
+    if (existingNew) {
+      const res = await supabaseNew.from("media").update({
         episodes_data: updated,
         download_url: updated[updated.length - 1]?.url || "",
-      })
-      .eq("id", series.id);
+      }).eq("id", series.id);
+      error = res.error;
+    } else {
+      const res = await supabaseNew.from("media").insert([{
+        title: series.title,
+        type: "series",
+        folder_category: series.folder_category,
+        translator: series.translator,
+        poster_url: series.poster_url,
+        trailer_url: series.trailer_url,
+        synopsis: series.synopsis,
+        year: series.year,
+        episodes_data: updated,
+        download_url: updated[updated.length - 1]?.url || "",
+        downloads_count: series.downloads_count || 0,
+        is_latest: true
+      }]);
+      error = res.error;
+    }
 
     if (error) {
       alert("❌ Habaye ikibazo: " + error.message);
@@ -361,14 +405,37 @@ export default function AdminSeriesManager() {
 
         updatedEpisodesList.push({ name: item.name, url: publicUrl });
 
-        await supabase
-          .from("media")
-          .update({
-            episodes_data: updatedEpisodesList,
-            download_url: publicUrl,
-            is_latest: true,
-          })
-          .eq("id", selectedSeries.id);
+        // HANO NI HO BIKORERWA: Niba ari iya old DB cyangwa new DB, ikomeza aho yari igeze cyangwa ikiyandika muri New Supabase ifite episodes nshya zose zihuranyije
+        const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", selectedSeries.id).single();
+
+        if (existingNew) {
+          await supabaseNew
+            .from("media")
+            .update({
+              episodes_data: updatedEpisodesList,
+              download_url: publicUrl,
+              is_latest: true,
+            })
+            .eq("id", selectedSeries.id);
+        } else {
+          // Niba yari iya Old DB, tuyinjiza muri New Supabase ifite izi episodes nshya zose zongeweho kugira ngo ikomereze aho yari igeze
+          await supabaseNew
+            .from("media")
+            .insert([{
+              title: selectedSeries.title,
+              type: "series",
+              folder_category: selectedSeries.folder_category,
+              translator: selectedSeries.translator,
+              poster_url: selectedSeries.poster_url,
+              trailer_url: selectedSeries.trailer_url,
+              synopsis: selectedSeries.synopsis,
+              year: selectedSeries.year,
+              episodes_data: updatedEpisodesList,
+              download_url: publicUrl,
+              downloads_count: selectedSeries.downloads_count || 0,
+              is_latest: true
+            }]);
+        }
 
         setStagedFiles((prev) =>
           prev.map((f, idx) =>
@@ -396,7 +463,7 @@ export default function AdminSeriesManager() {
 
       await Promise.all(workers);
 
-      setNotification(`🎉 Episodes nshya zongerewe kuri "${selectedSeries.title}"!`);
+      setNotification(`🎉 Episodes nshya zongerewe kuri "${selectedSeries.title}" maze zibitswa muri New Supabase!`);
       setEditableEpisodes(updatedEpisodesList);
       setStagedFiles([]);
       setUploading(false);
@@ -643,7 +710,7 @@ export default function AdminSeriesManager() {
                 disabled={savingMeta}
                 className="w-full bg-violet-600 text-white font-black text-xs py-3 rounded-xl cursor-pointer"
               >
-                {savingMeta ? "Biri kubikwa..." : "💾 Bika Impinduka Zose"}
+                {savingMeta ? "Biri kubikwa..." : "💾 Bika Impinduka kuri New Supabase"}
               </button>
 
               <form onSubmit={handleAppendEpisodes} className="pt-4 border-t space-y-3">

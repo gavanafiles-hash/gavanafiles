@@ -3,9 +3,15 @@ import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
 
-const SUPABASE_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// 1. PROJECT YA KERA (Gusoma gusa)
+const SUPABASE_OLD_URL = "https://erlodtwgrvzugzjdakfq.supabase.co";
+const SUPABASE_OLD_KEY = "sb_publishable_GBQqAF7dV4FukTFqKzkXdA_x3QX93sy";
+export const supabaseOld = createClient(SUPABASE_OLD_URL, SUPABASE_OLD_KEY);
+
+// 2. PROJECT NSHYA (Gusoma, Guhindura, no Gusiba)
+const SUPABASE_NEW_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
+const SUPABASE_NEW_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
+export const supabaseNew = createClient(SUPABASE_NEW_URL, SUPABASE_NEW_KEY);
 
 interface StagedFile {
   name: string;
@@ -79,25 +85,24 @@ export default function AdminMoviesManager() {
   const [notification, setNotification] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Pause & Resume States
   const [pausedIndices, setPausedIndices] = useState<number[]>([]);
   const xhrRefs = useRef<{ [key: number]: XMLHttpRequest }>({});
 
   const fetchMoviesList = async () => {
-    const { data, error } = await supabase
-      .from("media")
-      .select("*")
-      .eq("type", "movie")
-      .order("created_at", { ascending: false });
+    const [oldRes, newRes] = await Promise.all([
+      supabaseOld.from("media").select("*").eq("type", "movie").order("created_at", { ascending: false }),
+      supabaseNew.from("media").select("*").eq("type", "movie").order("created_at", { ascending: false }),
+    ]);
 
-    if (!error && data) {
-      setMoviesList(data);
-      if (selectedMovie) {
-        const updatedCurrent = data.find((m) => m.id === selectedMovie.id);
-        if (updatedCurrent) {
-          setSelectedMovie(updatedCurrent);
-          setEditableParts(updatedCurrent.episodes_data || []);
-        }
+    const combined = [...(newRes.data || []), ...(oldRes.data || [])];
+    const unique = Array.from(new Map(combined.map((item) => [item.id, item])).values()) as MovieItem[];
+    setMoviesList(unique);
+
+    if (selectedMovie) {
+      const updatedCurrent = unique.find((m) => m.id === selectedMovie.id);
+      if (updatedCurrent) {
+        setSelectedMovie(updatedCurrent);
+        setEditableParts(updatedCurrent.episodes_data || []);
       }
     }
   };
@@ -161,11 +166,6 @@ export default function AdminMoviesManager() {
     );
   }, [searchQuery, moviesList]);
 
-  const openViewModal = (movie: MovieItem) => {
-    setSelectedMovie(movie);
-    setModalMode("view");
-  };
-
   const openEditModal = (movie: MovieItem) => {
     setSelectedMovie(movie);
     setEditTitle(movie.title);
@@ -195,27 +195,30 @@ export default function AdminMoviesManager() {
     }
 
     setSavingMeta(true);
-    const { error } = await supabase
+    const updatePayload = {
+      title: editTitle.trim(),
+      folder_category: editCategory.trim(),
+      translator: editTranslator.trim(),
+      year: editYear.trim(),
+      poster_url: editPoster.trim(),
+      trailer_url: editTrailer.trim(),
+      synopsis: editSynopsis.trim(),
+      episodes_data: editableParts,
+      download_url: editableParts[0]?.url || "",
+    };
+
+    // GUSARA / KUHANDLERIKE: Bikorwa kuri New Supabase gusa
+    const { error } = await supabaseNew
       .from("media")
-      .update({
-        title: editTitle.trim(),
-        folder_category: editCategory.trim(),
-        translator: editTranslator.trim(),
-        year: editYear.trim(),
-        poster_url: editPoster.trim(),
-        trailer_url: editTrailer.trim(),
-        synopsis: editSynopsis.trim(),
-        episodes_data: editableParts,
-        download_url: editableParts[0]?.url || "",
-      })
+      .update(updatePayload)
       .eq("id", selectedMovie.id);
 
     setSavingMeta(false);
 
     if (error) {
-      alert("❌ Habaye ikibazo mu kuvugurura: " + error.message);
+      alert("❌ Habaye ikibazo mu kuvugurura kuri New Supabase: " + error.message);
     } else {
-      setNotification(`✅ Filime "${editTitle}" yavuguruwe neza!`);
+      setNotification(`✅ Filime "${editTitle}" yavuguruwe neza muri New Supabase!`);
       await fetchMoviesList();
       closeModal();
       setTimeout(() => setNotification(null), 3500);
@@ -225,11 +228,11 @@ export default function AdminMoviesManager() {
   const handleDeleteMovie = async (movie: MovieItem) => {
     if (!confirm(`Wifuza koko gusiba filime "${movie.title}" burundu?`)) return;
 
-    const { error } = await supabase.from("media").delete().eq("id", movie.id);
+    const { error } = await supabaseNew.from("media").delete().eq("id", movie.id);
     if (error) {
       alert("❌ Habaye ikibazo mu gusiba: " + error.message);
     } else {
-      setNotification(`🗑️ Filime "${movie.title}" yasibwe burundu!`);
+      setNotification(`🗑️ Filime "${movie.title}" yasibwe!`);
       if (selectedMovie?.id === movie.id) closeModal();
       fetchMoviesList();
       setTimeout(() => setNotification(null), 3500);
@@ -370,10 +373,7 @@ export default function AdminMoviesManager() {
               }
             };
 
-            xhr.onerror = () => {
-              reject(new Error("NetworkError"));
-            };
-
+            xhr.onerror = () => reject(new Error("NetworkError"));
             xhr.ontimeout = () => reject(new Error("Timeout"));
             xhr.send(chunk);
           }).catch((err) => {
@@ -389,7 +389,7 @@ export default function AdminMoviesManager() {
 
         updatedPartsList.push({ name: item.name, url: publicUrl });
 
-        await supabase
+        await supabaseNew
           .from("media")
           .update({
             episodes_data: updatedPartsList,
@@ -424,7 +424,7 @@ export default function AdminMoviesManager() {
 
       await Promise.all(workers);
 
-      setNotification(`🎉 Parts nshya zongerewe kuri "${selectedMovie.title}"!`);
+      setNotification(`🎉 Parts nshya zongerewe kuri "${selectedMovie.title}" muri New Supabase!`);
       setEditableParts(updatedPartsList);
       setStagedFiles([]);
       setUploading(false);
@@ -458,7 +458,7 @@ export default function AdminMoviesManager() {
                 Movies File Manager (2-Week Folders)
               </h1>
               <p className="text-xs text-slate-500 font-medium">
-                Amafilime yose ari muri folders z'ibyumweru bibiri • Total Downloads:{" "}
+                Amafilime yose yo muri Old & New DB • Total Downloads:{" "}
                 <span className="text-emerald-600 font-extrabold">
                   {totalAllDownloads.toLocaleString()}
                 </span>
@@ -660,7 +660,7 @@ export default function AdminMoviesManager() {
                 disabled={savingMeta}
                 className="w-full bg-indigo-600 text-white font-black text-xs py-3 rounded-xl cursor-pointer"
               >
-                {savingMeta ? "Biri kubikwa..." : "💾 Bika Impinduka Zose"}
+                {savingMeta ? "Biri kubikwa..." : "💾 Bika Impinduka kuri New Supabase"}
               </button>
 
               <form onSubmit={handleAppendMovieParts} className="pt-4 border-t space-y-3">
