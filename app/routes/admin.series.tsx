@@ -86,7 +86,23 @@ export default function AdminSeriesManager() {
     ]);
 
     const combined = [...(newRes.data || []), ...(oldRes.data || [])];
-    const unique = Array.from(new Map(combined.map((item) => [item.id, item])).values()) as SeriesItem[];
+    
+    // YUNGURURA DUPLICATES HAKORITSEHO TITLE NA TYPE KU BURYO HATAZAGIRA IBYANDIKWA KABIRI
+    const uniqueMap = new Map();
+    combined.forEach((item) => {
+      const key = `${item.title.toLowerCase().trim()}_series`;
+      if (!uniqueMap.has(key)) {
+        uniqueMap.set(key, item);
+      } else {
+        const existing = uniqueMap.get(key);
+        // Niba iyo muri New Supabase ihari cyangwa ifite ID nshya, tuyiha agaciro
+        if (Number(item.id) >= 45 || item.created_at > existing.created_at) {
+          uniqueMap.set(key, item);
+        }
+      }
+    });
+
+    const unique = Array.from(uniqueMap.values()) as SeriesItem[];
     setSeriesList(unique);
 
     if (selectedSeries) {
@@ -162,18 +178,13 @@ export default function AdminSeriesManager() {
       download_url: editableEpisodes[editableEpisodes.length - 1]?.url || editableEpisodes[0]?.url || "",
     };
 
-    // Niba iyi series yari iya Old Database (id yayo itari muri New), tuyikorera uburyo bwo kuyimuriira cyangwa kuyibyaza muri New Supabase (upsert/insert) cyangwa tukayivugurura niba isanzwe muri New Supabase.
-    // Hano dukoresha upsert cyangwa update ukurikije niba yari isanzwe muri New.
     let error = null;
-    
-    // Reba niba isanzwe muri New Supabase
     const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", selectedSeries.id).single();
 
     if (existingNew) {
       const res = await supabaseNew.from("media").update(updatePayload).eq("id", selectedSeries.id);
       error = res.error;
     } else {
-      // Niba yari iya Old DB kandi igiye kuvugururwa cyangwa kongerwaho, tuyandika muri New Supabase nka record nshya (cyangwa tuyihuza)
       const { error: insError } = await supabaseNew.from("media").insert([{
         ...updatePayload,
         type: "series",
@@ -216,8 +227,6 @@ export default function AdminSeriesManager() {
     if (!confirm(`Wifuza gusiba "${epToDelete.name}" muri "${series.title}"?`)) return;
 
     const updated = series.episodes_data.filter((_, i) => i !== originalIndex);
-    
-    // Niba ari iya old DB, twemeza ko igiye muri New Supabase igihe ihinduwe
     const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", series.id).single();
 
     let error = null;
@@ -386,10 +395,7 @@ export default function AdminSeriesManager() {
               }
             };
 
-            xhr.onerror = () => {
-              reject(new Error("NetworkError"));
-            };
-
+            xhr.onerror = () => reject(new Error("NetworkError"));
             xhr.ontimeout = () => reject(new Error("Timeout"));
             xhr.send(chunk);
           }).catch((err) => {
@@ -405,7 +411,6 @@ export default function AdminSeriesManager() {
 
         updatedEpisodesList.push({ name: item.name, url: publicUrl });
 
-        // HANO NI HO BIKORERWA: Niba ari iya old DB cyangwa new DB, ikomeza aho yari igeze cyangwa ikiyandika muri New Supabase ifite episodes nshya zose zihuranyije
         const { data: existingNew } = await supabaseNew.from("media").select("id").eq("id", selectedSeries.id).single();
 
         if (existingNew) {
@@ -418,7 +423,6 @@ export default function AdminSeriesManager() {
             })
             .eq("id", selectedSeries.id);
         } else {
-          // Niba yari iya Old DB, tuyinjiza muri New Supabase ifite izi episodes nshya zose zongeweho kugira ngo ikomereze aho yari igeze
           await supabaseNew
             .from("media")
             .insert([{
