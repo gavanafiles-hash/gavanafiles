@@ -3,8 +3,8 @@ import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
 
-const SUPABASE_URL = "https://erlodtwgrvzugzjdakfq.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_GBQqAF7dV4FukTFqKzkXdA_x3QX93sy";
+const SUPABASE_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 interface StagedFile {
