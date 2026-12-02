@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router";
 import { AdminShell } from "~/components/AdminShell";
 import { createClient } from "@supabase/supabase-js";
@@ -13,10 +13,12 @@ const SUPABASE_NEW_URL = "https://iesscgeoxjvmzzopxwco.supabase.co";
 const SUPABASE_NEW_KEY = "sb_publishable_tPaxXV8bMtVuliwbCU3RHg_WO3amkh2";
 export const supabaseNew = createClient(SUPABASE_NEW_URL, SUPABASE_NEW_KEY);
 
+const FALLBACK_POSTER = "/og-banner.png";
+
 interface StagedFile {
   name: string;
   file: File;
-  status: "pending" | "uploading" | "completed" | "error";
+  status: "pending" | "uploading" | "waiting_prev" | "completed" | "error";
   progressText: string;
   progressPercent: number;
 }
@@ -30,6 +32,32 @@ interface MediaItem {
   downloads_count: number;
   episodes_data: { name: string; url: string }[];
   created_at: string;
+}
+
+function slugifySegment(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function composeR2FolderPath(params: {
+  mediaType: "movie" | "series";
+  year: string;
+  folderName: string;
+  translator: string;
+  subFolder: string;
+}): string {
+  const segments = [
+    "files",
+    slugifySegment(params.mediaType) || "series",
+    slugifySegment(params.year) || String(new Date().getFullYear()),
+    slugifySegment(params.folderName) || "general",
+    slugifySegment(params.translator),
+    slugifySegment(params.subFolder),
+  ].filter(Boolean);
+  return segments.join("/");
 }
 
 export default function AdminDashboard() {
@@ -61,20 +89,36 @@ export default function AdminDashboard() {
   };
 
   const [categories, setCategories] = useState<string[]>([
-    "Action", "Sci-Fi", "Chinese", "Korea", "Drama", "Romance", "Animation"
+    "america",
+    "Action",
+    "Sci-Fi",
+    "Chinese",
+    "Korea",
+    "Drama",
+    "Romance",
+    "Animation",
   ]);
   const [newCat, setNewCat] = useState("");
 
   const [translators, setTranslators] = useState<string[]>([
-    "Rocky", "Sankara", "Perfect", "Siniya", "Sikov", "Gaheza", "Junior Giti", "B the Great"
+    "sanka",
+    "Rocky",
+    "Sankara",
+    "Perfect",
+    "Siniya",
+    "Sikov",
+    "Gaheza",
+    "Junior Giti",
+    "B the Great",
   ]);
   const [newTranslator, setNewTranslator] = useState("");
 
   const [formData, setFormData] = useState({
     title: "",
-    type: "movie" as "movie" | "series",
-    folderCategory: "Action",
-    translator: "Rocky",
+    type: "series" as "movie" | "series",
+    folderCategory: "america",
+    translator: "sanka",
+    subFolder: "movie",
     rating: "8.5",
     year: new Date().getFullYear().toString(),
     posterUrl: "",
@@ -90,7 +134,31 @@ export default function AdminDashboard() {
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
 
   const [pausedIndices, setPausedIndices] = useState<number[]>([]);
+  const pausedIndicesRef = useRef<number[]>([]);
   const xhrRefs = useRef<{ [key: number]: XMLHttpRequest }>({});
+  const completedSetRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    pausedIndicesRef.current = pausedIndices;
+  }, [pausedIndices]);
+
+  const targetR2FolderPath = useMemo(
+    () =>
+      composeR2FolderPath({
+        mediaType: formData.type,
+        year: formData.year,
+        folderName: formData.folderCategory,
+        translator: formData.translator,
+        subFolder: formData.subFolder,
+      }),
+    [
+      formData.type,
+      formData.year,
+      formData.folderCategory,
+      formData.translator,
+      formData.subFolder,
+    ]
+  );
 
   // Kurura amakuru muri za databases zombi kugira ngo zose zigaragare muri admin
   const fetchMediaList = async () => {
@@ -100,7 +168,9 @@ export default function AdminDashboard() {
     ]);
 
     const combined = [...(newRes.data || []), ...(oldRes.data || [])];
-    const unique = Array.from(new Map(combined.map((item) => [item.id, item])).values()) as MediaItem[];
+    const unique = Array.from(
+      new Map(combined.map((item) => [item.id, item])).values()
+    ) as MediaItem[];
     setMediaList(unique);
   };
 
@@ -112,7 +182,9 @@ export default function AdminDashboard() {
     }
 
     const found = mediaList.find(
-      (m) => m.title.toLowerCase().trim() === val.toLowerCase().trim() && m.type === formData.type
+      (m) =>
+        m.title.toLowerCase().trim() === val.toLowerCase().trim() &&
+        m.type === formData.type
     );
 
     if (found) {
@@ -128,8 +200,8 @@ export default function AdminDashboard() {
     if (!newCat.trim()) return;
     const formatted = newCat.trim();
     if (!categories.includes(formatted)) {
-      setCategories([...categories, formatted]);
-      setFormData({ ...formData, folderCategory: formatted });
+      setCategories((prev) => [formatted, ...prev]);
+      setFormData((prev) => ({ ...prev, folderCategory: formatted }));
       setNotification(`✅ Folder "${formatted}" yaremwe neza!`);
     }
     setNewCat("");
@@ -140,8 +212,8 @@ export default function AdminDashboard() {
     if (!newTranslator.trim()) return;
     const formatted = newTranslator.trim();
     if (!translators.includes(formatted)) {
-      setTranslators([...translators, formatted]);
-      setFormData({ ...formData, translator: formatted });
+      setTranslators((prev) => [formatted, ...prev]);
+      setFormData((prev) => ({ ...prev, translator: formatted }));
       setNotification(`✅ Umusobanuzi "${formatted}" yongewemo neza!`);
     }
     setNewTranslator("");
@@ -158,7 +230,9 @@ export default function AdminDashboard() {
     Array.from(files).forEach((file, index) => {
       let defaultName = "";
       if (formData.type === "movie") {
-        const letter = letters[stagedFiles.length + index] || `Part ${stagedFiles.length + index + 1}`;
+        const letter =
+          letters[stagedFiles.length + index] ||
+          `Part ${stagedFiles.length + index + 1}`;
         defaultName = `Part ${letter}`;
       } else {
         const nextEpNum = stagedFiles.length + index + 1;
@@ -174,18 +248,37 @@ export default function AdminDashboard() {
       });
     });
 
-    setStagedFiles([...stagedFiles, ...newStaged]);
+    setStagedFiles((prev) => [...prev, ...newStaged]);
     e.target.value = "";
   };
 
   const handleUpdateFileName = (index: number, newName: string) => {
-    const updated = [...stagedFiles];
-    updated[index].name = newName;
-    setStagedFiles(updated);
+    setStagedFiles((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, name: newName } : item))
+    );
   };
 
   const handleRemoveStagedFile = (index: number) => {
-    setStagedFiles(stagedFiles.filter((_, i) => i !== index));
+    setStagedFiles((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const waitUntilPreviousIsComplete = async (index: number, prevName: string) => {
+    if (index <= 0) return;
+    while (!completedSetRef.current.has(index - 1)) {
+      setStagedFiles((prev) =>
+        prev.map((f, idx) =>
+          idx === index
+            ? {
+                ...f,
+                status: "waiting_prev",
+                progressPercent: 100,
+                progressText: `⏳ Yageze ku ntego — itegereje ${prevName} ko irangira complete...`,
+              }
+            : f
+        )
+      );
+      await new Promise((r) => setTimeout(r, 400));
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -198,7 +291,9 @@ export default function AdminDashboard() {
 
     const normalizedTitle = formData.title.toLowerCase().trim();
     const existingMedia = mediaList.find(
-      (m) => m.title.toLowerCase().trim() === normalizedTitle && m.type === formData.type
+      (m) =>
+        m.title.toLowerCase().trim() === normalizedTitle &&
+        m.type === formData.type
     );
 
     if (existingMedia) {
@@ -209,10 +304,71 @@ export default function AdminDashboard() {
     }
 
     setUploading(true);
-    setOverallProgress(`Gutangira kohereza amavidiyo ${stagedFiles.length} (2 ziri gukora icyarimwe)...`);
+    completedSetRef.current = new Set();
+    setOverallProgress(
+      `Kohereza ebyiri ebyiri muri ${targetR2FolderPath} (iy'inyuma itegereza iy'imbere)...`
+    );
 
     let createdRecordId: string | null = existingMedia ? existingMedia.id : null;
-    const publishedParts: { name: string; url: string }[] = existingMedia ? [...existingMedia.episodes_data] : [];
+    const publishedParts: { name: string; url: string }[] = existingMedia
+      ? [...existingMedia.episodes_data]
+      : [];
+
+    // Buri video ibika { name, url } yayo ku murongo wayo kugira ngo zandikwe mu buryo bukurikiranye
+    const orderedResults: ({ name: string; url: string } | null)[] = stagedFiles.map(
+      () => null
+    );
+    let nextDbCommitIndex = 0;
+
+    const flushCompletedToSupabase = async () => {
+      while (
+        nextDbCommitIndex < stagedFiles.length &&
+        orderedResults[nextDbCommitIndex] !== null
+      ) {
+        const entry = orderedResults[nextDbCommitIndex]!;
+        publishedParts.push(entry);
+
+        const payload = {
+          title: formData.title.trim(),
+          type: formData.type,
+          folder_category: formData.folderCategory,
+          translator: formData.translator,
+          rating: formData.rating,
+          year: formData.year,
+          download_url: entry.url,
+          episodes_data: [...publishedParts],
+          poster_url: formData.posterUrl.trim(),
+          trailer_url: formData.trailerUrl.trim(),
+          synopsis: formData.synopsis.trim(),
+          is_latest: true,
+          downloads_count: 0,
+        };
+
+        if (!createdRecordId) {
+          const { data: insertedData, error: insertError } = await supabaseNew
+            .from("media")
+            .insert([payload])
+            .select("id")
+            .single();
+
+          if (insertError) throw insertError;
+          createdRecordId = insertedData.id;
+        } else {
+          const { error: updateError } = await supabaseNew
+            .from("media")
+            .update({
+              episodes_data: [...publishedParts],
+              download_url: entry.url,
+              is_latest: true,
+            })
+            .eq("id", createdRecordId);
+
+          if (updateError) throw updateError;
+        }
+
+        nextDbCommitIndex++;
+      }
+    };
 
     try {
       const CONCURRENCY_LIMIT = 2;
@@ -223,7 +379,9 @@ export default function AdminDashboard() {
 
         setStagedFiles((prev) =>
           prev.map((f, idx) =>
-            idx === i ? { ...f, status: "uploading", progressText: "Gutegura link..." } : f
+            idx === i
+              ? { ...f, status: "uploading", progressText: "Gutegura link ya R2..." }
+              : f
           )
         );
 
@@ -234,21 +392,30 @@ export default function AdminDashboard() {
           body: JSON.stringify({
             fileName: item.file.name,
             fileType: item.file.type || "video/mp4",
+            folderPath: targetR2FolderPath,
+            mediaType: formData.type,
+            year: formData.year,
+            folderName: formData.folderCategory,
+            translator: formData.translator,
+            subFolder: formData.subFolder,
           }),
         });
 
-        if (!presRes.ok) throw new Error(`Gushaka Presigned URL byanze kuri ${item.name}.`);
+        if (!presRes.ok) {
+          throw new Error(`Gushaka Presigned URL byanze kuri ${item.name}.`);
+        }
         const presData = await presRes.json();
         const uploadUrl = presData.uploadUrl || presData.presignedUrl;
         const publicUrl = presData.publicUrl || presData.fileUrl;
 
-        if (!uploadUrl) throw new Error(`Nta uploadUrl yabonetse kuri ${item.name}.`);
+        if (!uploadUrl || !publicUrl) {
+          throw new Error(`Nta uploadUrl / publicUrl yabonetse kuri ${item.name}.`);
+        }
 
         let uploadedBytes = 0;
 
         while (uploadedBytes < item.file.size) {
-          while (!navigator.onLine || pausedIndices.includes(i)) {
-            await new Promise((r) => setTimeout(r, 1000));
+          while (!navigator.onLine || pausedIndicesRef.current.includes(i)) {
             setStagedFiles((prev) =>
               prev.map((f, idx) =>
                 idx === i
@@ -261,6 +428,7 @@ export default function AdminDashboard() {
                   : f
               )
             );
+            await new Promise((r) => setTimeout(r, 1000));
           }
 
           const chunk = item.file.slice(uploadedBytes);
@@ -271,7 +439,10 @@ export default function AdminDashboard() {
 
             xhr.open("PUT", uploadUrl);
             xhr.setRequestHeader("Content-Type", item.file.type || "video/mp4");
-            xhr.setRequestHeader("Content-Range", `bytes ${uploadedBytes}-${item.file.size - 1}/${item.file.size}`);
+            xhr.setRequestHeader(
+              "Content-Range",
+              `bytes ${uploadedBytes}-${item.file.size - 1}/${item.file.size}`
+            );
             xhr.timeout = 86400000;
 
             xhr.upload.onprogress = (event) => {
@@ -307,57 +478,27 @@ export default function AdminDashboard() {
             xhr.onerror = () => reject(new Error("NetworkError"));
             xhr.ontimeout = () => reject(new Error("Timeout"));
             xhr.send(chunk);
-          }).catch((err) => {
+          }).catch(async (err: Error) => {
             if (err.message === "NetworkError" || !navigator.onLine) {
               while (!navigator.onLine) {
-                new Promise((r) => setTimeout(r, 2000));
+                await new Promise((r) => setTimeout(r, 2000));
               }
-            } else {
+            } else if (!pausedIndicesRef.current.includes(i)) {
               throw err;
             }
           });
         }
 
-        publishedParts.push({ name: item.name, url: publicUrl });
-
-        const payload = {
-          title: formData.title.trim(),
-          type: formData.type,
-          folder_category: formData.folderCategory,
-          translator: formData.translator,
-          rating: formData.rating,
-          year: formData.year,
-          download_url: publicUrl,
-          episodes_data: [...publishedParts],
-          poster_url: formData.posterUrl.trim(),
-          trailer_url: formData.trailerUrl.trim(),
-          synopsis: formData.synopsis.trim(),
-          is_latest: true,
-          downloads_count: 0,
-        };
-
-        // UBURU BWO KUBIKA: BIJYENGA KURI NEW SUPABASE GUSA
-        if (!createdRecordId) {
-          const { data: insertedData, error: insertError } = await supabaseNew
-            .from("media")
-            .insert([payload])
-            .select("id")
-            .single();
-
-          if (insertError) throw insertError;
-          createdRecordId = insertedData.id;
-        } else {
-          const { error: updateError } = await supabaseNew
-            .from("media")
-            .update({
-              episodes_data: [...publishedParts],
-              download_url: publicUrl,
-              is_latest: true,
-            })
-            .eq("id", createdRecordId);
-
-          if (updateError) throw updateError;
+        // Niba iy'inyuma yarangije upload mbere y'iy'imbere, itegereza ko iy'imbere iba complete
+        const prevItem = i > 0 ? stagedFiles[i - 1] : null;
+        if (prevItem) {
+          await waitUntilPreviousIsComplete(i, prevItem.name);
         }
+
+        orderedResults[i] = { name: item.name, url: publicUrl };
+        await flushCompletedToSupabase();
+
+        completedSetRef.current.add(i);
 
         setStagedFiles((prev) =>
           prev.map((f, idx) =>
@@ -366,7 +507,7 @@ export default function AdminDashboard() {
                   ...f,
                   status: "completed",
                   progressPercent: 100,
-                  progressText: "Live kuri Website ✅",
+                  progressText: "Complete • Live kuri Website ✅",
                 }
               : f
           )
@@ -378,25 +519,25 @@ export default function AdminDashboard() {
         .map(async () => {
           while (currentIndex < stagedFiles.length) {
             const currentIdx = currentIndex++;
-            setOverallProgress(`Kohereza amavidiyo (2 ziri gukora icyarimwe)...`);
+            setOverallProgress(
+              `Kohereza ebyiri ebyiri muri ${targetR2FolderPath} (ku murongo)...`
+            );
             await uploadSingleFileWithControls(currentIdx);
           }
         });
 
       await Promise.all(workers);
 
-      setNotification(`🎉 "${formData.title}" yoherejwe neza kuri New Supabase!`);
-      setFormData({
+      setNotification(
+        `🎉 "${formData.title}" yoherejwe neza ku murongo muri ${targetR2FolderPath}!`
+      );
+      setFormData((prev) => ({
+        ...prev,
         title: "",
-        type: "movie",
-        folderCategory: categories[0] || "Action",
-        translator: translators[0],
-        rating: "8.5",
-        year: new Date().getFullYear().toString(),
         posterUrl: "",
         trailerUrl: "",
         synopsis: "",
-      });
+      }));
       setStagedFiles([]);
       setUploading(false);
       setOverallProgress("");
@@ -422,9 +563,11 @@ export default function AdminDashboard() {
               R
             </div>
             <div>
-              <h1 className="text-xl font-black text-slate-900">RebaNova Upload & Control Center</h1>
+              <h1 className="text-xl font-black text-slate-900">
+                RebaNova Upload & Control Center
+              </h1>
               <p className="text-xs text-slate-500 font-semibold">
-                Displaying Old & New DB • Uploads go to New Supabase 🚀
+                2x Ordered Upload (Wait for Prev Complete) • R2 Nested Folders 🚀
               </p>
             </div>
           </div>
@@ -452,28 +595,47 @@ export default function AdminDashboard() {
         </div>
 
         {notification && (
-          <div role="status" className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-sm">
+          <div
+            role="status"
+            className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm p-4 rounded-2xl text-center font-bold shadow-sm"
+          >
             {notification}
           </div>
         )}
 
         <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
           <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
-            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Total Library</p>
-            <p className="mt-2 text-2xl font-black text-slate-900">{mediaList.length}</p>
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+              Total Library
+            </p>
+            <p className="mt-2 text-2xl font-black text-slate-900">
+              {mediaList.length}
+            </p>
           </div>
           <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
-            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Movies</p>
-            <p className="mt-2 text-2xl font-black text-indigo-600">{mediaList.filter((i) => i.type === "movie").length}</p>
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+              Movies
+            </p>
+            <p className="mt-2 text-2xl font-black text-indigo-600">
+              {mediaList.filter((i) => i.type === "movie").length}
+            </p>
           </div>
           <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
-            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Series</p>
-            <p className="mt-2 text-2xl font-black text-violet-600">{mediaList.filter((i) => i.type === "series").length}</p>
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+              Series
+            </p>
+            <p className="mt-2 text-2xl font-black text-violet-600">
+              {mediaList.filter((i) => i.type === "series").length}
+            </p>
           </div>
           <div className="rounded-2xl border border-slate-200/80 bg-white p-4 sm:p-5 shadow-sm">
-            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">Downloads</p>
+            <p className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+              Downloads
+            </p>
             <p className="mt-2 text-2xl font-black text-emerald-600">
-              {mediaList.reduce((sum, item) => sum + (Number(item.downloads_count) || 0), 0).toLocaleString()}
+              {mediaList
+                .reduce((sum, item) => sum + (Number(item.downloads_count) || 0), 0)
+                .toLocaleString()}
             </p>
           </div>
         </section>
@@ -482,10 +644,10 @@ export default function AdminDashboard() {
           <div className="lg:col-span-2 bg-white border border-slate-200/80 p-6 sm:p-8 rounded-2xl space-y-6 shadow-sm">
             <div className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                <span>🚀</span> Shyiramo Filime cyangwa Series Nshya (New Supabase)
+                <span>🚀</span> Shyiramo Filime cyangwa Series Nshya (R2 Folders)
               </h2>
-              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
-                ⚡ Auto-Publish Real-Time
+              <span className="text-[11px] font-mono font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-3 py-1 rounded-full truncate max-w-xs">
+                {targetR2FolderPath}/
               </span>
             </div>
 
@@ -525,12 +687,14 @@ export default function AdminDashboard() {
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="sm:col-span-2 space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">Izina rya Filime cyangwa Series</label>
+                  <label className="text-xs font-bold text-slate-700">
+                    Izina rya Filime cyangwa Series
+                  </label>
                   <input
                     type="text"
                     required
                     disabled={uploading}
-                    placeholder="Urugero: Avatar 3 cyangwa Prison Break"
+                    placeholder="Urugero: Friends cyangwa Blossom in Darkness"
                     value={formData.title}
                     onChange={(e) => handleTitleChange(e.target.value)}
                     className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
@@ -542,24 +706,32 @@ export default function AdminDashboard() {
                   )}
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">Umwaka</label>
+                  <label className="text-xs font-bold text-slate-700">
+                    Umwaka (Folder)
+                  </label>
                   <input
                     type="text"
                     disabled={uploading}
                     value={formData.year}
-                    onChange={(e) => setFormData({ ...formData, year: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, year: e.target.value })
+                    }
                     className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">📁 Folder / Category</label>
+                  <label className="text-xs font-bold text-slate-700">
+                    📁 Folder / Category
+                  </label>
                   <select
                     value={formData.folderCategory}
                     disabled={uploading}
-                    onChange={(e) => setFormData({ ...formData, folderCategory: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, folderCategory: e.target.value })
+                    }
                     className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
                     {categories.map((cat) => (
@@ -571,11 +743,15 @@ export default function AdminDashboard() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">🎙️ Umusobanuzi</label>
+                  <label className="text-xs font-bold text-slate-700">
+                    🎙️ Umusobanuzi (Folder)
+                  </label>
                   <select
                     value={formData.translator}
                     disabled={uploading}
-                    onChange={(e) => setFormData({ ...formData, translator: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, translator: e.target.value })
+                    }
                     className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   >
                     {translators.map((t) => (
@@ -584,6 +760,22 @@ export default function AdminDashboard() {
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700">
+                    📂 Sub-folder (R2)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={uploading}
+                    placeholder="movie"
+                    value={formData.subFolder}
+                    onChange={(e) =>
+                      setFormData({ ...formData, subFolder: e.target.value })
+                    }
+                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
+                  />
                 </div>
               </div>
 
@@ -604,7 +796,12 @@ export default function AdminDashboard() {
                   <div className="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-black text-xs px-5 py-2.5 rounded-xl shadow transition cursor-pointer">
                     <span>Hitamo Amavidiyo (Select Files)</span>
                   </div>
-                  <p className="text-xs text-slate-500 font-bold">Cyangwa kurura (Drag & Drop) amavidiyo hano.</p>
+                  <p className="text-xs text-slate-500 font-bold">
+                    Bizajya muri:{" "}
+                    <span className="font-mono text-indigo-700">
+                      {targetR2FolderPath}/
+                    </span>
+                  </p>
                 </div>
 
                 {stagedFiles.length > 0 && (
@@ -614,16 +811,23 @@ export default function AdminDashboard() {
                     </div>
 
                     {stagedFiles.map((item, index) => (
-                      <div key={index} className="bg-white p-3 rounded-xl border border-slate-200 space-y-1.5 shadow-sm">
+                      <div
+                        key={index}
+                        className="bg-white p-3 rounded-xl border border-slate-200 space-y-1.5 shadow-sm"
+                      >
                         <div className="flex items-center gap-2">
                           <input
                             type="text"
                             value={item.name}
                             disabled={uploading}
-                            onChange={(e) => handleUpdateFileName(index, e.target.value)}
+                            onChange={(e) =>
+                              handleUpdateFileName(index, e.target.value)
+                            }
                             className="w-24 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold text-slate-800"
                           />
-                          <span className="text-xs text-slate-600 truncate flex-1 font-medium">{item.file.name}</span>
+                          <span className="text-xs text-slate-600 truncate flex-1 font-medium">
+                            {item.file.name}
+                          </span>
                           {!uploading && (
                             <button
                               type="button"
@@ -639,7 +843,15 @@ export default function AdminDashboard() {
                         </div>
 
                         <div className="flex justify-between items-center text-[11px] font-bold">
-                          <span className={item.status === "completed" ? "text-emerald-600" : "text-indigo-600"}>
+                          <span
+                            className={
+                              item.status === "completed"
+                                ? "text-emerald-600"
+                                : item.status === "waiting_prev"
+                                ? "text-amber-600"
+                                : "text-indigo-600"
+                            }
+                          >
                             {item.progressText}
                           </span>
                           <span className="uppercase text-[9px] px-2 py-0.5 rounded border bg-slate-100 text-slate-600">
@@ -650,7 +862,11 @@ export default function AdminDashboard() {
                         <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden border">
                           <div
                             className={`h-full transition-all ${
-                              item.status === "completed" ? "bg-emerald-500" : "bg-indigo-600"
+                              item.status === "completed"
+                                ? "bg-emerald-500"
+                                : item.status === "waiting_prev"
+                                ? "bg-amber-500"
+                                : "bg-indigo-600"
                             }`}
                             style={{ width: `${item.progressPercent}%` }}
                           ></div>
@@ -662,15 +878,20 @@ export default function AdminDashboard() {
                               type="button"
                               onClick={() => {
                                 if (pausedIndices.includes(index)) {
-                                  setPausedIndices(pausedIndices.filter((i) => i !== index));
+                                  setPausedIndices(
+                                    pausedIndices.filter((i) => i !== index)
+                                  );
                                 } else {
                                   setPausedIndices([...pausedIndices, index]);
-                                  if (xhrRefs.current[index]) xhrRefs.current[index].abort();
+                                  if (xhrRefs.current[index])
+                                    xhrRefs.current[index].abort();
                                 }
                               }}
                               className="bg-amber-100 hover:bg-amber-200 text-amber-800 text-[10px] font-extrabold px-3 py-1 rounded-lg cursor-pointer"
                             >
-                              {pausedIndices.includes(index) ? "▶️ Resume" : "⏸️ Pause"}
+                              {pausedIndices.includes(index)
+                                ? "▶️ Resume"
+                                : "⏸️ Pause"}
                             </button>
                           </div>
                         )}
@@ -682,24 +903,47 @@ export default function AdminDashboard() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">🖼️ Poster Image URL</label>
-                  <input
-                    type="url"
-                    disabled={uploading}
-                    placeholder="https://..."
-                    value={formData.posterUrl}
-                    onChange={(e) => setFormData({ ...formData, posterUrl: e.target.value })}
-                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
-                  />
+                  <label className="text-xs font-bold text-slate-700">
+                    🖼️ Poster Image URL
+                  </label>
+                  <div className="flex items-center gap-2.5">
+                    <img
+                      src={formData.posterUrl.trim() || FALLBACK_POSTER}
+                      alt="Poster preview"
+                      onError={(e) => {
+                        if (
+                          e.currentTarget.src !==
+                          window.location.origin + FALLBACK_POSTER
+                        ) {
+                          e.currentTarget.src = FALLBACK_POSTER;
+                        }
+                      }}
+                      className="w-10 h-12 rounded-lg object-cover bg-slate-100 border border-slate-200 shrink-0"
+                    />
+                    <input
+                      type="url"
+                      disabled={uploading}
+                      placeholder="https://..."
+                      value={formData.posterUrl}
+                      onChange={(e) =>
+                        setFormData({ ...formData, posterUrl: e.target.value })
+                      }
+                      className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-bold text-slate-700">🎥 YouTube Trailer URL</label>
+                  <label className="text-xs font-bold text-slate-700">
+                    🎥 YouTube Trailer URL
+                  </label>
                   <input
                     type="url"
                     disabled={uploading}
                     placeholder="https://youtube.com/watch?v=..."
                     value={formData.trailerUrl}
-                    onChange={(e) => setFormData({ ...formData, trailerUrl: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, trailerUrl: e.target.value })
+                    }
                     className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 text-sm text-slate-900 font-semibold focus:outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -707,7 +951,9 @@ export default function AdminDashboard() {
 
               {uploading && (
                 <div className="bg-indigo-50 border border-indigo-200 p-4 rounded-2xl text-center space-y-1">
-                  <p className="text-xs font-black text-indigo-700 animate-pulse">{overallProgress}</p>
+                  <p className="text-xs font-black text-indigo-700 animate-pulse">
+                    {overallProgress}
+                  </p>
                 </div>
               )}
 
@@ -716,7 +962,9 @@ export default function AdminDashboard() {
                 disabled={uploading || stagedFiles.length === 0}
                 className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-black text-sm py-4 rounded-2xl shadow-lg shadow-indigo-200 transition cursor-pointer disabled:opacity-50"
               >
-                {uploading ? "Biri koherezwa..." : `💾 OHEREZA ${stagedFiles.length} VIDEOS KURI NEW SUPABASE`}
+                {uploading
+                  ? "Biri koherezwa..."
+                  : `💾 OHEREZA ${stagedFiles.length} VIDEOS MURI R2 FOLDER`}
               </button>
             </form>
           </div>
@@ -724,12 +972,12 @@ export default function AdminDashboard() {
           <div className="space-y-6">
             <div className="bg-white border border-slate-200/80 p-6 rounded-2xl space-y-4 shadow-sm">
               <h3 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
-                <span>📁</span> Kora Category Nshya
+                <span>📁</span> Kora Folder / Category Nshya
               </h3>
               <div className="flex gap-2">
                 <input
                   type="text"
-                  placeholder="Izina rya category..."
+                  placeholder="Izina rya folder (urugero: america)..."
                   value={newCat}
                   onChange={(e) => setNewCat(e.target.value)}
                   className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
@@ -744,9 +992,20 @@ export default function AdminDashboard() {
               </div>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {categories.map((c) => (
-                  <span key={c} className="text-[11px] font-bold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-1.5 rounded-xl">
+                  <button
+                    type="button"
+                    key={c}
+                    onClick={() =>
+                      setFormData((prev) => ({ ...prev, folderCategory: c }))
+                    }
+                    className={`text-[11px] font-bold border px-3 py-1.5 rounded-xl cursor-pointer transition ${
+                      formData.folderCategory === c
+                        ? "bg-indigo-600 text-white border-indigo-600"
+                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
                     {c}
-                  </span>
+                  </button>
                 ))}
               </div>
             </div>
@@ -773,9 +1032,20 @@ export default function AdminDashboard() {
               </div>
               <div className="flex flex-col gap-2 pt-1 max-h-48 overflow-y-auto">
                 {translators.map((t) => (
-                  <span key={t} className="text-[11px] font-semibold bg-slate-50 border border-slate-200 text-slate-700 px-3 py-2 rounded-xl">
+                  <button
+                    type="button"
+                    key={t}
+                    onClick={() =>
+                      setFormData((prev) => ({ ...prev, translator: t }))
+                    }
+                    className={`text-left text-[11px] font-semibold border px-3 py-2 rounded-xl cursor-pointer transition ${
+                      formData.translator === t
+                        ? "bg-violet-600 text-white border-violet-600 font-bold"
+                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
                     {t}
-                  </span>
+                  </button>
                 ))}
               </div>
             </div>
