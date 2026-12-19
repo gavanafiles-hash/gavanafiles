@@ -2,10 +2,9 @@ import { type RouteConfig, index, route } from "@react-router/dev/routes";
 
 export default [
   index("routes/home.tsx"),
-  route("api/admin/login", "routes/api.admin.login.ts"),
-  route("api/admin/session", "routes/api.admin.session.ts"),
-  route("admin/dashboard", "routes/admin.dashboard.tsx"),
-  route("api/admin/upload", "routes/api.admin.upload.ts"),
-  route("admin/movies", "routes/admin.movies.tsx"),
-  route("admin/series", "routes/admin.series.tsx"),
+  route("r2-drive", "routes/r2-drive.tsx"),
+  route("api/r2-drive", "routes/api.r2-drive.ts"),
+  route("api/r2-upload", "routes/api.r2-upload.ts"),
+  route("watch", "routes/watch.tsx"),
+  route("api/download", "routes/api.download.ts"),
 ] satisfies RouteConfig;

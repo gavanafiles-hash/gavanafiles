@@ -1,38 +1,149 @@
 @import "tailwindcss";
 
+:root {
+  --astro-bg: #060813;
+  --astro-surface: rgba(15, 23, 42, 0.78);
+  --astro-surface-elevated: rgba(15, 23, 42, 0.94);
+  --astro-border: rgba(129, 140, 248, 0.22);
+  --astro-text: #f8fafc;
+  --astro-muted: #94a3b8;
+  --astro-primary: #6366f1;
+  --astro-accent: #22d3ee;
+  --astro-glow: rgba(99, 102, 241, 0.28);
+}
+
+.astro-light {
+  --astro-bg: #f4f6ff;
+  --astro-surface: rgba(255, 255, 255, 0.84);
+  --astro-surface-elevated: #ffffff;
+  --astro-border: rgba(79, 70, 229, 0.16);
+  --astro-text: #0f172a;
+  --astro-muted: #64748b;
+  --astro-primary: #4f46e5;
+  --astro-accent: #0891b2;
+  --astro-glow: rgba(79, 70, 229, 0.16);
+}
+
 @layer base {
-  :root {
-    color-scheme: light;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    background: #f5f7fb;
-    color: #0f172a;
-    font-synthesis: none;
-    text-rendering: optimizeLegibility;
+  html,
+  body {
+    background-color: var(--astro-bg);
+    color: var(--astro-text);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  html, body {
-    min-height: 100%;
-    margin: 0;
-    background: #f5f7fb;
-  }
-
-  body {
-    color: #0f172a;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  }
-
-  button, input, select, textarea {
-    font: inherit;
-  }
-
-  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-    outline: 3px solid rgb(99 102 241 / 28%);
-    outline-offset: 2px;
-  }
-
   ::selection {
-    background: rgb(99 102 241 / 18%);
+    background-color: rgba(99, 102, 241, 0.35);
+    color: #ffffff;
+  }
+}
+
+/* Astro Modern Surface & Cosmic Grid */
+.astro-shell {
+  position: relative;
+  background-color: var(--astro-bg);
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(99, 102, 241, 0.24), transparent),
+    radial-gradient(ellipse 55% 40% at 88% 12%, rgba(34, 211, 238, 0.12), transparent),
+    radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+.astro-light .astro-shell,
+.astro-shell.astro-light {
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(99, 102, 241, 0.14), transparent),
+    radial-gradient(ellipse 55% 40% at 88% 12%, rgba(14, 165, 233, 0.1), transparent),
+    radial-gradient(rgba(79, 70, 229, 0.12) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+/* Glass Card / Panel */
+.astro-card {
+  background: var(--astro-surface);
+  border: 1px solid var(--astro-border);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow:
+    0 20px 50px -12px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease,
+    box-shadow 200ms ease,
+    background-color 200ms ease;
+}
+
+.astro-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: rgba(129, 140, 248, 0.48);
+  box-shadow:
+    0 24px 56px -14px var(--astro-glow),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+}
+
+/* Primary Astro Gradient Button */
+.astro-btn-primary {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 55%, #06b6d4 100%);
+  color: #ffffff;
+  box-shadow: 0 10px 25px -5px rgba(79, 70, 229, 0.45);
+  transition:
+    transform 150ms ease,
+    filter 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.astro-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 14px 30px -5px rgba(99, 102, 241, 0.6);
+}
+
+.astro-btn-primary:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Astro Input Field */
+.astro-input {
+  background-color: rgba(2, 6, 23, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: var(--astro-text);
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease,
+    background-color 160ms ease;
+}
+
+.astro-light .astro-input {
+  background-color: rgba(248, 250, 252, 0.9);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+.astro-input:focus {
+  outline: none;
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+}
+
+/* Clean Scrollbars on Desktop */
+@media (min-width: 768px) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(129, 140, 248, 0.45);
   }
 }
