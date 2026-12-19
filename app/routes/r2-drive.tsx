@@ -36,6 +36,8 @@ import {
   Pause,
   WifiOff,
   PlayCircle,
+  Menu,
+  Sparkles,
 } from "lucide-react";
 
 interface DriveFolder {
@@ -100,11 +102,10 @@ const SESSION_KEY = "rebanova_auth_session";
 const STARRED_KEY = "rebanova_r2_starred_keys";
 const MULTIPART_STATE_KEY = "rebanova_r2_multipart_resume_v1";
 
-// 2 icyarimwe (niba ari 10: 2 ziragenda, imwe irangize ikora complete, indi ijyemo gutyo gutyo)
 const FILE_CONCURRENCY = 2;
 const PART_CONCURRENCY = 3;
-const PART_SIZE = 16 * 1024 * 1024; // 16 MB buri part
-const MULTIPART_THRESHOLD = 25 * 1024 * 1024; // >= 25 MB (1GB+ videos) ikoresha multipart
+const PART_SIZE = 16 * 1024 * 1024; // 16 MB per part
+const MULTIPART_THRESHOLD = 25 * 1024 * 1024; // >= 25 MB uses resumable multipart upload
 const MAX_PART_RETRIES = 5;
 
 function formatBytes(bytes: number) {
@@ -121,10 +122,10 @@ function formatBytes(bytes: number) {
 function getFileIcon(name: string) {
   const lower = String(name || "").toLowerCase();
   if (/\.(mp4|mkv|webm|mov|avi)$/.test(lower)) {
-    return <FileVideo className="w-5 h-5 text-blue-600" />;
+    return <FileVideo className="w-5 h-5 text-indigo-500" />;
   }
   if (/\.(mp3|wav|ogg|m4a|aac)$/.test(lower)) {
-    return <FileAudio className="w-5 h-5 text-indigo-500" />;
+    return <FileAudio className="w-5 h-5 text-cyan-500" />;
   }
   if (/\.(png|jpg|jpeg|webp|gif)$/.test(lower)) {
     return <FileImage className="w-5 h-5 text-emerald-500" />;
@@ -173,7 +174,7 @@ function saveMultipartResumeState(
     current[fingerprint] = state;
     window.localStorage.setItem(MULTIPART_STATE_KEY, JSON.stringify(current));
   } catch {
-    // ignore storage quota errors
+    // ignore storage errors
   }
 }
 
@@ -189,144 +190,30 @@ function clearMultipartResumeState(fingerprint: string) {
   }
 }
 
-function sendPartXhr(
-  partUrl: string,
-  chunk: Blob,
-  shouldAbortRef: { current: boolean },
-  onChunkProgress: (loadedInPart: number) => void
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (shouldAbortRef.current || !navigator.onLine) {
-      reject(new Error("PAUSED_OFFLINE"));
-      return;
-    }
-
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", partUrl, true);
-
-    const abortCheckInterval = window.setInterval(() => {
-      if (shouldAbortRef.current || !navigator.onLine) {
-        window.clearInterval(abortCheckInterval);
-        try {
-          xhr.abort();
-        } catch {
-          // ignore
-        }
-        reject(new Error("PAUSED_OFFLINE"));
-      }
-    }, 250);
-
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        onChunkProgress(event.loaded);
-      }
-    };
-
-    xhr.onload = () => {
-      window.clearInterval(abortCheckInterval);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        const rawEtag =
-          xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
-        const cleanEtag = rawEtag.replace(/^"+|"+$/g, "");
-        onChunkProgress(chunk.size);
-        resolve(cleanEtag || `part-${Date.now()}`);
-      } else {
-        reject(new Error(`Part upload yanze (HTTP ${xhr.status}).`));
-      }
-    };
-
-    xhr.onerror = () => {
-      window.clearInterval(abortCheckInterval);
-      reject(new Error("PAUSED_OFFLINE"));
-    };
-
-    xhr.onabort = () => {
-      window.clearInterval(abortCheckInterval);
-      reject(new Error("PAUSED_OFFLINE"));
-    };
-
-    xhr.send(chunk);
-  });
-}
-
-function uploadSmallFileXhr(
-  uploadUrl: string,
-  file: File,
-  shouldAbortRef: { current: boolean },
-  onProgress: (loaded: number, total: number, pct: number) => void
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (shouldAbortRef.current || !navigator.onLine) {
-      reject(new Error("PAUSED_OFFLINE"));
-      return;
-    }
-
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", uploadUrl, true);
-    if (file.type) {
-      xhr.setRequestHeader("Content-Type", file.type);
-    }
-
-    const abortCheckInterval = window.setInterval(() => {
-      if (shouldAbortRef.current || !navigator.onLine) {
-        window.clearInterval(abortCheckInterval);
-        try {
-          xhr.abort();
-        } catch {
-          // ignore
-        }
-        reject(new Error("PAUSED_OFFLINE"));
-      }
-    }, 250);
-
-    xhr.upload.onprogress = (event) => {
-      const total = event.lengthComputable ? event.total : file.size;
-      const loaded = event.loaded;
-      const pct =
-        total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-      onProgress(loaded, total, pct);
-    };
-
-    xhr.onload = () => {
-      window.clearInterval(abortCheckInterval);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(file.size, file.size, 100);
-        resolve();
-      } else {
-        reject(new Error(`Upload yanze (HTTP ${xhr.status}).`));
-      }
-    };
-
-    xhr.onerror = () => {
-      window.clearInterval(abortCheckInterval);
-      reject(new Error("PAUSED_OFFLINE"));
-    };
-
-    xhr.onabort = () => {
-      window.clearInterval(abortCheckInterval);
-      reject(new Error("PAUSED_OFFLINE"));
-    };
-
-    xhr.send(file);
-  });
-}
-
 export default function R2DriveRoute() {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const pauseRequestedRef = useRef(false);
+
+  const pauseAllRef = useRef(false);
+  const pausedItemIdsRef = useRef<Set<string>>(new Set());
+  const activeXhrsByItemRef = useRef>>(
+    new Map()
+  );
   const queueRef = useRef<UploadQueueItem[]>([]);
+  const isUploadingRef = useRef(false);
 
   const [authChecked, setAuthChecked] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
 
+  // Clean light Astro UI by default on mobile & desktop
   const [darkMode, setDarkMode] = useState(false);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [section, setSection] = useState<NavSection>("my-drive");
   const [currentPrefix, setCurrentPrefix] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [files, setFiles] = useState<DriveFile[]>([]);
@@ -355,7 +242,7 @@ export default function R2DriveRoute() {
   const [deletingFolder, setDeletingFolder] = useState(false);
   const [deleteFolderError, setDeleteFolderError] = useState("");
 
-  // Upload Files drawer/panel
+  // Upload Files panel/drawer
   const [showUploadPanel, setShowUploadPanel] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadTargetFolder, setUploadTargetFolder] = useState("");
@@ -365,6 +252,10 @@ export default function R2DriveRoute() {
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
+
+  useEffect(() => {
+    isUploadingRef.current = isUploadingQueue;
+  }, [isUploadingQueue]);
 
   useEffect(() => {
     try {
@@ -396,6 +287,175 @@ export default function R2DriveRoute() {
       // ignore storage errors
     }
   }, []);
+
+  const registerXhrForItem = (itemId: string, xhr: XMLHttpRequest) => {
+    let set = activeXhrsByItemRef.current.get(itemId);
+    if (!set) {
+      set = new Set();
+      activeXhrsByItemRef.current.set(itemId, set);
+    }
+    set.add(xhr);
+  };
+
+  const unregisterXhrForItem = (itemId: string, xhr: XMLHttpRequest) => {
+    const set = activeXhrsByItemRef.current.get(itemId);
+    if (!set) return;
+    set.delete(xhr);
+    if (set.size === 0) {
+      activeXhrsByItemRef.current.delete(itemId);
+    }
+  };
+
+  const abortItemXhrs = (itemId: string) => {
+    const set = activeXhrsByItemRef.current.get(itemId);
+    if (!set) return;
+    for (const xhr of Array.from(set)) {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    activeXhrsByItemRef.current.delete(itemId);
+  };
+
+  const isItemPaused = (itemId: string) => {
+    return pauseAllRef.current || pausedItemIdsRef.current.has(itemId) || !navigator.onLine;
+  };
+
+  const sendPartXhr = (
+    itemId: string,
+    partUrl: string,
+    chunk: Blob,
+    onChunkProgress: (loadedInPart: number) => void
+  ): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      if (isItemPaused(itemId)) {
+        reject(new Error("PAUSED_OFFLINE"));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", partUrl, true);
+      registerXhrForItem(itemId, xhr);
+
+      const cleanup = () => {
+        unregisterXhrForItem(itemId, xhr);
+      };
+
+      xhr.upload.onprogress = (event) => {
+        if (isItemPaused(itemId)) {
+          cleanup();
+          try {
+            xhr.abort();
+          } catch {
+            // ignore
+          }
+          reject(new Error("PAUSED_OFFLINE"));
+          return;
+        }
+        if (event.lengthComputable) {
+          onChunkProgress(event.loaded);
+        }
+      };
+
+      xhr.onload = () => {
+        cleanup();
+        if (isItemPaused(itemId)) {
+          reject(new Error("PAUSED_OFFLINE"));
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          const rawEtag =
+            xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
+          const cleanEtag = rawEtag.replace(/^"+|"+$/g, "");
+          onChunkProgress(chunk.size);
+          resolve(cleanEtag || `part-${Date.now()}`);
+        } else {
+          reject(new Error(`Part upload yanze (HTTP ${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error("PAUSED_OFFLINE"));
+      };
+
+      xhr.onabort = () => {
+        cleanup();
+        reject(new Error("PAUSED_OFFLINE"));
+      };
+
+      xhr.send(chunk);
+    });
+  };
+
+  const uploadSmallFileXhr = (
+    itemId: string,
+    uploadUrl: string,
+    file: File,
+    onProgress: (loaded: number) => void
+  ): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      if (isItemPaused(itemId)) {
+        reject(new Error("PAUSED_OFFLINE"));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", uploadUrl, true);
+      if (file.type) {
+        xhr.setRequestHeader("Content-Type", file.type);
+      }
+      registerXhrForItem(itemId, xhr);
+
+      const cleanup = () => {
+        unregisterXhrForItem(itemId, xhr);
+      };
+
+      xhr.upload.onprogress = (event) => {
+        if (isItemPaused(itemId)) {
+          cleanup();
+          try {
+            xhr.abort();
+          } catch {
+            // ignore
+          }
+          reject(new Error("PAUSED_OFFLINE"));
+          return;
+        }
+        if (event.lengthComputable) {
+          onProgress(event.loaded);
+        }
+      };
+
+      xhr.onload = () => {
+        cleanup();
+        if (isItemPaused(itemId)) {
+          reject(new Error("PAUSED_OFFLINE"));
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(file.size);
+          resolve();
+        } else {
+          reject(new Error(`Upload yanze (HTTP ${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error("PAUSED_OFFLINE"));
+      };
+
+      xhr.onabort = () => {
+        cleanup();
+        reject(new Error("PAUSED_OFFLINE"));
+      };
+
+      xhr.send(file);
+    });
+  };
 
   const handleLogout = () => {
     try {
@@ -613,13 +673,15 @@ export default function R2DriveRoute() {
 
   const uploadSingleQueueItem = async (targetItem: UploadQueueItem) => {
     const id = targetItem.id;
+    pausedItemIdsRef.current.delete(id);
+
     const latestFromRef = queueRef.current.find((q) => q.id === id);
     const currentItem = latestFromRef || targetItem;
     const file = currentItem.file;
     const totalSize = Math.max(1, file.size || 0);
     const fingerprint = getResumeFingerprint(file, currentItem.targetFolder);
 
-    if (pauseRequestedRef.current || !navigator.onLine) {
+    if (isItemPaused(id)) {
       setQueue((prev) =>
         prev.map((q) =>
           q.id === id
@@ -627,8 +689,8 @@ export default function R2DriveRoute() {
                 ...q,
                 status: "paused",
                 error: !navigator.onLine
-                  ? "Interineti yavuyeho — ihagaze aho igeze."
-                  : "Yahagaritswe — kanda Resume.",
+                  ? "Offline — paused where it stopped."
+                  : "Paused — click Resume to continue.",
               }
             : q
         )
@@ -666,7 +728,6 @@ export default function R2DriveRoute() {
     };
 
     try {
-      // Dosiye nini (>= 25MB, 1GB+ videos): Multipart Upload ihagarara ikabisubiramo aho igeze
       if (file.size >= MULTIPART_THRESHOLD) {
         let uploadKey = currentItem.uploadKey || "";
         let uploadId = currentItem.uploadId || "";
@@ -692,7 +753,7 @@ export default function R2DriveRoute() {
           const createData = await safeParseJson(createRes);
           if (!createRes.ok || !createData?.uploadId || !createData?.key) {
             throw new Error(
-              createData?.error || "Byanze gutangiza multipart upload."
+              createData?.error || "Failed to initialize multipart upload."
             );
           }
           uploadKey = createData.key;
@@ -765,7 +826,7 @@ export default function R2DriveRoute() {
 
         const runPartWorker = async () => {
           while (partCursor < pendingPartNumbers.length) {
-            if (pauseRequestedRef.current || !navigator.onLine) {
+            if (isItemPaused(id)) {
               throw new Error("PAUSED_OFFLINE");
             }
             const partNumber = pendingPartNumbers[partCursor++];
@@ -779,7 +840,7 @@ export default function R2DriveRoute() {
             let attempt = 0;
 
             while (attempt < MAX_PART_RETRIES) {
-              if (pauseRequestedRef.current || !navigator.onLine) {
+              if (isItemPaused(id)) {
                 throw new Error("PAUSED_OFFLINE");
               }
               attempt += 1;
@@ -796,13 +857,13 @@ export default function R2DriveRoute() {
                 });
                 const urlData = await safeParseJson(urlRes);
                 if (!urlRes.ok || !urlData?.partUrl) {
-                  throw new Error(urlData?.error || "Byanze gufata part URL.");
+                  throw new Error(urlData?.error || "Failed to get part URL.");
                 }
 
                 etag = await sendPartXhr(
+                  id,
                   urlData.partUrl,
                   chunk,
-                  pauseRequestedRef,
                   (loadedInPart) => {
                     partActiveLoaded.set(partNumber, loadedInPart);
                     persistProgress();
@@ -813,11 +874,7 @@ export default function R2DriveRoute() {
                 partActiveLoaded.delete(partNumber);
                 persistProgress();
 
-                if (
-                  partErr?.message === "PAUSED_OFFLINE" ||
-                  !navigator.onLine ||
-                  pauseRequestedRef.current
-                ) {
+                if (partErr?.message === "PAUSED_OFFLINE" || isItemPaused(id)) {
                   throw new Error("PAUSED_OFFLINE");
                 }
                 if (attempt >= MAX_PART_RETRIES) {
@@ -861,7 +918,7 @@ export default function R2DriveRoute() {
         const completeData = await safeParseJson(completeRes);
         if (!completeRes.ok) {
           throw new Error(
-            completeData?.error || "Byanze gusoza multipart upload."
+            completeData?.error || "Failed to complete multipart upload."
           );
         }
 
@@ -886,7 +943,6 @@ export default function R2DriveRoute() {
         return;
       }
 
-      // Dosiye nto (< 25 MB): Presigned PUT
       const signRes = await fetch("/api/r2-upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -899,14 +955,11 @@ export default function R2DriveRoute() {
       });
       const signData = await safeParseJson(signRes);
       if (!signRes.ok || !signData?.uploadUrl) {
-        throw new Error(signData?.error || "Byanze gufata upload URL.");
+        throw new Error(signData?.error || "Failed to get upload URL.");
       }
 
-      await uploadSmallFileXhr(
-        signData.uploadUrl,
-        file,
-        pauseRequestedRef,
-        (loaded) => updateItemProgress(loaded)
+      await uploadSmallFileXhr(id, signData.uploadUrl, file, (loaded) =>
+        updateItemProgress(loaded)
       );
 
       setQueue((prev) =>
@@ -925,20 +978,29 @@ export default function R2DriveRoute() {
         )
       );
     } catch (err: any) {
-      if (
-        err?.message === "PAUSED_OFFLINE" ||
-        !navigator.onLine ||
-        pauseRequestedRef.current
-      ) {
+      abortItemXhrs(id);
+      const savedCompletedBytes =
+        (queueRef.current.find((q) => q.id === id)?.completedParts?.length ||
+          0) * PART_SIZE;
+      const clampedSaved = Math.min(file.size, savedCompletedBytes);
+      const clampedPct =
+        file.size > 0
+          ? Math.min(100, Math.round((clampedSaved / file.size) * 100))
+          : 0;
+
+      if (err?.message === "PAUSED_OFFLINE" || isItemPaused(id)) {
         setQueue((prev) =>
           prev.map((q) =>
             q.id === id
               ? {
                   ...q,
                   status: "paused",
+                  loadedBytes:
+                    file.size >= MULTIPART_THRESHOLD ? clampedSaved : 0,
+                  progress: file.size >= MULTIPART_THRESHOLD ? clampedPct : 0,
                   error: !navigator.onLine
-                    ? "Interineti yavuyeho — ihagaze aho igeze."
-                    : "Yahagaritswe — kanda Resume.",
+                    ? "Offline — paused at saved checkpoint."
+                    : "Paused — click Resume to continue.",
                 }
               : q
           )
@@ -952,7 +1014,7 @@ export default function R2DriveRoute() {
             ? {
                 ...q,
                 status: "error",
-                error: err?.message || "Upload yanze.",
+                error: err?.message || "Upload failed.",
               }
             : q
         )
@@ -960,43 +1022,53 @@ export default function R2DriveRoute() {
     }
   };
 
-  const runQueueWithTwoWorkers = async () => {
-    if (isUploadingQueue) return;
-    pauseRequestedRef.current = false;
+  const runQueueWorkers = async (specificIds?: string[]) => {
+    if (isUploadingRef.current) return;
+    pauseAllRef.current = false;
     setIsUploadingQueue(true);
+    isUploadingRef.current = true;
     setErrorBanner("");
 
-    const pendingIds = queueRef.current
-      .filter(
-        (item) =>
-          item.status === "queued" ||
-          item.status === "paused" ||
-          item.status === "error"
-      )
-      .map((item) => item.id);
+    const candidateIds =
+      specificIds && specificIds.length > 0
+        ? specificIds
+        : queueRef.current
+            .filter(
+              (item) =>
+                item.status === "queued" ||
+                item.status === "paused" ||
+                item.status === "error"
+            )
+            .map((item) => item.id);
+
+    for (const cid of candidateIds) {
+      pausedItemIdsRef.current.delete(cid);
+    }
 
     let cursor = 0;
 
     const worker = async () => {
-      while (!pauseRequestedRef.current && navigator.onLine) {
-        const nextId = pendingIds[cursor++];
+      while (!pauseAllRef.current && navigator.onLine) {
+        const nextId = candidateIds[cursor++];
         if (!nextId) break;
+        if (pausedItemIdsRef.current.has(nextId)) continue;
         const latestItem = queueRef.current.find((q) => q.id === nextId);
-        if (!latestItem) continue;
-        if (latestItem.status === "done") continue;
+        if (!latestItem || latestItem.status === "done") continue;
         await uploadSingleQueueItem(latestItem);
       }
     };
 
-    // Hagenda 2 icyarimwe: imwe irangira ikora complete indi ikinjiramo gutyo gutyo
     await Promise.all(
       Array.from(
-        { length: Math.min(FILE_CONCURRENCY, Math.max(1, pendingIds.length)) },
+        {
+          length: Math.min(FILE_CONCURRENCY, Math.max(1, candidateIds.length)),
+        },
         () => worker()
       )
     );
 
     setIsUploadingQueue(false);
+    isUploadingRef.current = false;
 
     if (!navigator.onLine) {
       setQueue((prev) =>
@@ -1005,20 +1077,20 @@ export default function R2DriveRoute() {
             ? {
                 ...q,
                 status: "paused",
-                error: "Interineti yavuyeho — ihagaze aho igeze.",
+                error: "Offline — paused where it stopped.",
               }
             : q
         )
       );
-      showToast("Interineti yavuyeho — upload ihagaze aho igeze.");
+      showToast("Offline — upload paused at saved point.");
       return;
     }
 
     const stillPausedOrError = queueRef.current.some(
       (q) => q.status === "paused" || q.status === "error"
     );
-    if (!stillPausedOrError && pendingIds.length > 0) {
-      showToast("Upload zose zirangiye (Complete)!");
+    if (!stillPausedOrError && candidateIds.length > 0) {
+      showToast("Uploads completed!");
     }
 
     if (section === "my-drive") {
@@ -1026,34 +1098,105 @@ export default function R2DriveRoute() {
     }
   };
 
-  const handleStartQueueUpload = async () => {
-    await runQueueWithTwoWorkers();
-  };
+  const handlePauseSingleItem = (itemId: string) => {
+    pausedItemIdsRef.current.add(itemId);
+    abortItemXhrs(itemId);
 
-  const handlePauseQueueUpload = () => {
-    pauseRequestedRef.current = true;
+    const target = queueRef.current.find((q) => q.id === itemId);
+    const savedBytes =
+      target && target.file.size >= MULTIPART_THRESHOLD
+        ? Math.min(
+            target.file.size,
+            (target.completedParts?.length || 0) * PART_SIZE
+          )
+        : 0;
+    const savedPct =
+      target && target.file.size > 0
+        ? Math.min(100, Math.round((savedBytes / target.file.size) * 100))
+        : 0;
+
     setQueue((prev) =>
       prev.map((q) =>
-        q.status === "uploading" || q.status === "queued"
-          ? { ...q, status: "paused", error: "Yahagaritswe — kanda Resume." }
+        q.id === itemId
+          ? {
+              ...q,
+              status: "paused",
+              loadedBytes: q.file.size >= MULTIPART_THRESHOLD ? savedBytes : 0,
+              progress: q.file.size >= MULTIPART_THRESHOLD ? savedPct : 0,
+              error: "Paused — click Resume to continue.",
+            }
           : q
       )
     );
-    showToast("Upload yahagaritswe.");
+    showToast("Item paused.");
   };
 
-  // Iyerekane interineti ivuyeho cyangwa igarutse
+  const handleResumeSingleItem = async (itemId: string) => {
+    pausedItemIdsRef.current.delete(itemId);
+    pauseAllRef.current = false;
+    setQueue((prev) =>
+      prev.map((q) =>
+        q.id === itemId ? { ...q, status: "queued", error: undefined } : q
+      )
+    );
+    await runQueueWorkers([itemId]);
+  };
+
+  const handleStartQueueUpload = async () => {
+    await runQueueWorkers();
+  };
+
+  const handlePauseQueueUpload = () => {
+    pauseAllRef.current = true;
+    for (const item of queueRef.current) {
+      if (item.status === "uploading" || item.status === "queued") {
+        pausedItemIdsRef.current.add(item.id);
+        abortItemXhrs(item.id);
+      }
+    }
+
+    setQueue((prev) =>
+      prev.map((q) => {
+        if (q.status !== "uploading" && q.status !== "queued") return q;
+        const savedBytes =
+          q.file.size >= MULTIPART_THRESHOLD
+            ? Math.min(
+                q.file.size,
+                (q.completedParts?.length || 0) * PART_SIZE
+              )
+            : 0;
+        const savedPct =
+          q.file.size > 0
+            ? Math.min(100, Math.round((savedBytes / q.file.size) * 100))
+            : 0;
+        return {
+          ...q,
+          status: "paused",
+          loadedBytes: q.file.size >= MULTIPART_THRESHOLD ? savedBytes : 0,
+          progress: q.file.size >= MULTIPART_THRESHOLD ? savedPct : 0,
+          error: "Paused — click Resume to continue.",
+        };
+      })
+    );
+    showToast("Upload paused.");
+  };
+
   useEffect(() => {
     const handleOffline = () => {
       setIsOnline(false);
-      pauseRequestedRef.current = true;
+      pauseAllRef.current = true;
+      for (const item of queueRef.current) {
+        if (item.status === "uploading" || item.status === "queued") {
+          abortItemXhrs(item.id);
+        }
+      }
       setQueue((prev) =>
         prev.map((q) =>
           q.status === "uploading" || q.status === "queued"
             ? {
                 ...q,
                 status: "paused",
-                error: "Interineti yavuyeho — ihagaze aho igeze.",
+                error: "Offline — paused where it stopped.",
               }
             : q
         )
@@ -1065,10 +1208,10 @@ export default function R2DriveRoute() {
       const hasResumable = queueRef.current.some(
         (q) => q.status === "paused" || q.status === "queued"
       );
-      if (hasResumable && !isUploadingQueue) {
-        pauseRequestedRef.current = false;
-        showToast("Interineti igarutse — upload irakomeza aho yari igeze!");
-        void runQueueWithTwoWorkers();
+      if (hasResumable && !isUploadingRef.current) {
+        pauseAllRef.current = false;
+        showToast("Back online — resuming upload.");
+        void runQueueWorkers();
       }
     };
 
@@ -1078,7 +1221,7 @@ export default function R2DriveRoute() {
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("online", handleOnline);
     };
-  }, [isUploadingQueue]);
+  }, [currentPrefix, section]);
 
   const handleMoveToTrash = async (key: string) => {
     setOpenMenuKey(null);
@@ -1090,7 +1233,7 @@ export default function R2DriveRoute() {
       });
       const data = await safeParseJson(res);
       if (!res.ok) throw new Error(data.error || "Byanze kwimura muri Trash.");
-      showToast("Dosiye yimuriwe muri Trash.");
+      showToast("Moved to Trash.");
       await loadDrive(currentPrefix);
     } catch (err: any) {
       setErrorBanner(err?.message || "Ikosa mu kwimura muri Trash.");
@@ -1111,7 +1254,7 @@ export default function R2DriveRoute() {
           throw new Error(d.error || `Byanze kwimura ${key}`);
         }
       }
-      showToast(`Amadosiye ${selectedKeys.length} yimuriwe muri Trash.`);
+      showToast(`${selectedKeys.length} items moved to Trash.`);
       setSelectedKeys([]);
       await loadDrive(currentPrefix);
     } catch (err: any) {
@@ -1128,7 +1271,7 @@ export default function R2DriveRoute() {
       });
       const data = await safeParseJson(res);
       if (!res.ok) throw new Error(data.error || "Byanze gukora Restore.");
-      showToast("Dosiye yagaruwe neza!");
+      showToast("Restored successfully.");
       await loadTrash();
     } catch (err: any) {
       setErrorBanner(err?.message || "Ikosa mu gukora Restore.");
@@ -1144,7 +1287,7 @@ export default function R2DriveRoute() {
       });
       const data = await safeParseJson(res);
       if (!res.ok) throw new Error(data.error || "Byanze gusiba burundu.");
-      showToast("Byasibwe burundu.");
+      showToast("Deleted permanently.");
       if (section === "trash") {
         await loadTrash();
       } else {
@@ -1157,7 +1300,7 @@ export default function R2DriveRoute() {
 
   const handleRename = async (file: DriveFile) => {
     setOpenMenuKey(null);
-    const nextName = window.prompt("Izina rishya:", file.name);
+    const nextName = window.prompt("New name:", file.name);
     if (!nextName || !nextName.trim() || nextName.trim() === file.name) return;
 
     try {
@@ -1172,23 +1315,22 @@ export default function R2DriveRoute() {
       });
       const data = await safeParseJson(res);
       if (!res.ok) throw new Error(data.error || "Byanze guhindura izina.");
-      showToast("Izina ryahinduwe.");
+      showToast("Renamed.");
       await loadDrive(currentPrefix);
     } catch (err: any) {
       setErrorBanner(err?.message || "Ikosa mu guhindura izina.");
     }
   };
 
-  // Copy plain watch URL yonyine (/watch?v=...) ihita ijya kuri watch.tsx
   const handleCopyWatchUrl = async (keyOrUrl: string) => {
     setOpenMenuKey(null);
     if (!keyOrUrl) return;
     const watchUrl = buildFullWatchUrl(keyOrUrl);
     try {
       await navigator.clipboard.writeText(watchUrl);
-      showToast("Watch link yakozwe copy yonyine!");
+      showToast("Watch link copied.");
     } catch {
-      showToast("Byanze gukora copy.");
+      showToast("Could not copy link.");
     }
   };
 
@@ -1248,28 +1390,56 @@ export default function R2DriveRoute() {
   }
 
   const shellBg = darkMode
-    ? "bg-slate-950 text-slate-100"
-    : "bg-slate-50 text-slate-900";
+    ? "astro-shell bg-[#060813] text-slate-100"
+    : "astro-shell astro-light bg-[#f5f7ff] text-slate-900";
   const panelBg = darkMode
-    ? "bg-slate-900 border-slate-800"
-    : "bg-white border-slate-200";
+    ? "bg-slate-900/85 border-slate-800/90 backdrop-blur-xl"
+    : "bg-white/90 border-slate-200/90 backdrop-blur-xl";
   const subtleText = darkMode ? "text-slate-400" : "text-slate-500";
 
   return (
-    <div className={`min-h-screen flex flex-col ${shellBg}`}>
+    <div className={`min-h-screen flex flex-col pb-16 md:pb-0 ${shellBg}`}>
+      {/* Distinct Astro Top Navbar — clean & non-crowded on mobile & desktop */}
       <header
-        className={`h-16 border-b px-4 flex items-center justify-between gap-4 ${panelBg}`}
+        className={`sticky top-0 z-30 border-b px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 ${panelBg}`}
       >
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm">
-            <Cloud className="w-5 h-5" />
-          </div>
-          <span className="font-bold text-base tracking-tight">
-            Gavana Files
-          </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="md:hidden p-2 rounded-xl border border-indigo-500/20 hover:bg-indigo-500/10 transition cursor-pointer shrink-0"
+            aria-label="Toggle folders menu"
+          >
+            <Menu className="w-4 h-4 text-indigo-500" />
+          </button>
+
+          <Link
+            to="/r2-drive"
+            onClick={() => {
+              setSection("my-drive");
+              setCurrentPrefix("");
+            }}
+            className="flex items-center gap-2 min-w-0"
+          >
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-indigo-600 via-violet-600 to-cyan-500 text-white flex items-center justify-center shadow-md shadow-indigo-600/25 shrink-0">
+              <Cloud className="w-4 h-4 sm:w-5 sm:h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-bold text-sm sm:text-base tracking-tight truncate">
+                  Gavana Films
+                </span>
+                <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20">
+                  <Sparkles className="w-2.5 h-2.5" />
+                  Astro
+                </span>
+              </div>
+            </div>
+          </Link>
         </div>
 
-        <div className="flex-1 max-w-xl">
+        {/* Desktop Search Pill */}
+        <div className="hidden md:block flex-1 max-w-md mx-3">
           <div className="relative">
             <Search
               className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${subtleText}`}
@@ -1278,82 +1448,169 @@ export default function R2DriveRoute() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search files..."
-              className={`w-full pl-10 pr-4 py-2 rounded-full border text-sm outline-none transition ${
-                darkMode
-                  ? "bg-slate-950 border-slate-800 focus:border-blue-500"
-                  : "bg-slate-100/80 border-slate-200 focus:bg-white focus:border-blue-500"
-              }`}
+              placeholder="Search R2 files & folders..."
+              className={`astro-input w-full pl-10 pr-4 py-2 rounded-2xl border text-xs sm:text-sm outline-none transition`}
             />
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Compact Action Cluster */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setShowUploadPanel(true)}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border text-xs font-semibold hover:border-blue-500 transition cursor-pointer"
+            className="astro-btn-primary inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl text-xs font-bold cursor-pointer"
           >
-            <Upload className="w-4 h-4 text-blue-600" />
+            <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             <span>Upload</span>
+            {queue.some((q) => q.status === "uploading" || q.status === "paused") && (
+              <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px]">
+                {overallProgress}%
+              </span>
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            className="p-2 rounded-xl border hover:border-blue-500 transition cursor-pointer"
+            className={`p-2 rounded-xl border transition cursor-pointer ${
+              darkMode
+                ? "bg-slate-900 border-slate-800 hover:border-indigo-500"
+                : "bg-white border-slate-200 hover:border-indigo-400"
+            }`}
             title="Toggle theme"
+            aria-label="Toggle theme"
           >
             {darkMode ? (
-              <Sun className="w-4 h-4" />
+              <Sun className="w-4 h-4 text-amber-400" />
             ) : (
-              <Moon className="w-4 h-4" />
+              <Moon className="w-4 h-4 text-indigo-600" />
             )}
           </button>
 
           <button
             type="button"
             onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-2 rounded-xl border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-semibold transition cursor-pointer"
             title="Logout"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span>Logout</span>
+            <span className="hidden sm:inline">Logout</span>
           </button>
         </div>
       </header>
 
+      {/* Mobile Search Bar Row */}
+      <div className={`md:hidden px-3 py-2 border-b ${panelBg}`}>
+        <div className="relative">
+          <Search
+            className={`w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 ${subtleText}`}
+          />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search files or folders..."
+            className="astro-input w-full pl-9 pr-3.5 py-2 rounded-xl border text-xs outline-none"
+          />
+        </div>
+      </div>
+
       {!isOnline && (
-        <div className="px-6 py-2 bg-amber-500/15 border-b border-amber-500/30 text-xs font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-2">
+        <div className="px-4 sm:px-6 py-2 bg-amber-500/15 border-b border-amber-500/30 text-xs font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-2">
           <WifiOff className="w-4 h-4 shrink-0" />
           <span>
-            Nta interneti ihari — upload ihagaze aho igeze kandi izahita ikomeza
-            interineti igarutse.
+            Offline mode — uploads are paused safely and will resume automatically
+            when connection returns.
           </span>
         </div>
       )}
 
       {toast && (
-        <div className="px-6 py-2 bg-emerald-600/10 border-b border-emerald-500/20 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+        <div className="px-4 sm:px-6 py-2 bg-emerald-500/15 border-b border-emerald-500/30 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
           {toast}
         </div>
       )}
       {errorBanner && (
-        <div className="px-6 py-2.5 bg-rose-600/10 border-b border-rose-500/30 text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center justify-between gap-4">
+        <div className="px-4 sm:px-6 py-2.5 bg-rose-500/15 border-b border-rose-500/30 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center justify-between gap-4">
           <span>{errorBanner}</span>
           <button
             type="button"
             onClick={() => setErrorBanner("")}
-            className="underline cursor-pointer"
+            className="underline cursor-pointer shrink-0"
           >
-            Funga
+            Close
           </button>
         </div>
       )}
 
-      <div className="flex-1 flex min-h-0">
+      <div className="flex-1 flex min-h-0 relative">
+        {/* Mobile Folder Drawer */}
+        {mobileMenuOpen && (
+          <div className="fixed inset-0 z-40 md:hidden bg-black/45 flex">
+            <div className={`w-72 max-w-[82vw] h-full border-r p-4 flex flex-col justify-between space-y-4 overflow-y-auto ${panelBg}`}>
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-bold">Astro Folders</span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSection("my-drive");
+                    setCurrentPrefix("");
+                    setMobileMenuOpen(false);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Home className="w-4 h-4" />
+                  <span>My Drive Root</span>
+                </button>
+
+                <div className="space-y-1">
+                  {folders.map((f) => (
+                    <button
+                      key={f.prefix}
+                      type="button"
+                      onClick={() => {
+                        setSection("my-drive");
+                        setCurrentPrefix(f.prefix);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold truncate transition cursor-pointer ${
+                        currentPrefix === f.prefix
+                          ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30"
+                          : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                      }`}
+                    >
+                      <Folder className="w-4 h-4 text-indigo-500 shrink-0" />
+                      <span className="truncate">{f.name}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-gradient-to-br from-indigo-600 via-violet-600 to-cyan-600 text-white space-y-1.5">
+                <p className="text-xs font-bold">R2 Bucket • files</p>
+                <p className="text-[11px] opacity-90">
+                  {formatBytes(bucketStorageBytes)} used • {bucketFilesCount} files
+                </p>
+              </div>
+            </div>
+            <div className="flex-1" onClick={() => setMobileMenuOpen(false)} />
+          </div>
+        )}
+
+        {/* Desktop Sidebar */}
         <aside
-          className={`w-60 border-r p-3 flex flex-col justify-between shrink-0 ${panelBg}`}
+          className={`hidden md:flex w-64 border-r p-3.5 flex-col justify-between shrink-0 ${panelBg}`}
         >
           <div className="space-y-4">
             <div className="space-y-1">
@@ -1365,8 +1622,8 @@ export default function R2DriveRoute() {
                 }}
                 className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition cursor-pointer ${
                   section === "my-drive" && currentPrefix === ""
-                    ? "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                    : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                    ? "bg-indigo-600 text-white shadow-sm shadow-indigo-600/25"
+                    : "hover:bg-slate-100 dark:hover:bg-slate-800/70"
                 }`}
               >
                 <Home className="w-4 h-4" />
@@ -1374,7 +1631,7 @@ export default function R2DriveRoute() {
               </button>
 
               {folders.length > 0 && section === "my-drive" && (
-                <div className="pl-4 space-y-1 pt-1">
+                <div className="pl-3 space-y-1 pt-1">
                   {folders.map((f) => (
                     <button
                       key={f.prefix}
@@ -1383,13 +1640,13 @@ export default function R2DriveRoute() {
                         setSection("my-drive");
                         setCurrentPrefix(f.prefix);
                       }}
-                      className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium truncate transition cursor-pointer ${
+                      className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-xs font-medium truncate transition cursor-pointer ${
                         currentPrefix === f.prefix
-                          ? "bg-blue-600 text-white"
-                          : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                          ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-bold"
+                          : "hover:bg-slate-100 dark:hover:bg-slate-800/70"
                       }`}
                     >
-                      <Folder className="w-3.5 h-3.5 shrink-0" />
+                      <Folder className="w-3.5 h-3.5 shrink-0 text-indigo-500" />
                       <span className="truncate">{f.name}</span>
                     </button>
                   ))}
@@ -1403,8 +1660,8 @@ export default function R2DriveRoute() {
                 onClick={() => setSection("starred")}
                 className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-sm font-medium transition cursor-pointer ${
                   section === "starred"
-                    ? "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                    : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-semibold"
+                    : "hover:bg-slate-100 dark:hover:bg-slate-800/70"
                 }`}
               >
                 <Star className="w-4 h-4" />
@@ -1416,8 +1673,8 @@ export default function R2DriveRoute() {
                 onClick={() => setSection("storage")}
                 className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl text-sm font-medium transition cursor-pointer ${
                   section === "storage"
-                    ? "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                    : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-semibold"
+                    : "hover:bg-slate-100 dark:hover:bg-slate-800/70"
                 }`}
               >
                 <span className="flex items-center gap-3">
@@ -1432,8 +1689,8 @@ export default function R2DriveRoute() {
                 onClick={() => setSection("trash")}
                 className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl text-sm font-medium transition cursor-pointer ${
                   section === "trash"
-                    ? "bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400"
-                    : "hover:bg-slate-100 dark:hover:bg-slate-800"
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-semibold"
+                    : "hover:bg-slate-100 dark:hover:bg-slate-800/70"
                 }`}
               >
                 <span className="flex items-center gap-3">
@@ -1449,8 +1706,8 @@ export default function R2DriveRoute() {
             </div>
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-blue-600 text-white space-y-2 shadow-sm">
-            <div className="flex items-center justify-between text-xs font-semibold">
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-indigo-600 via-violet-600 to-cyan-600 text-white space-y-2 shadow-lg shadow-indigo-600/20">
+            <div className="flex items-center justify-between text-xs font-bold">
               <span className="flex items-center gap-1.5">
                 <HardDrive className="w-3.5 h-3.5" />
                 Storage Used
@@ -1458,7 +1715,7 @@ export default function R2DriveRoute() {
               <span className="opacity-90">R2 • files</span>
             </div>
             <div className="w-full h-1.5 rounded-full bg-white/25 overflow-hidden">
-              <div className="h-full w-1/3 bg-white rounded-full" />
+              <div className="h-full w-2/5 bg-white rounded-full" />
             </div>
             <p className="text-[11px] font-semibold">
               {formatBytes(bucketStorageBytes)} used • {bucketFilesCount} files
@@ -1466,22 +1723,23 @@ export default function R2DriveRoute() {
           </div>
         </aside>
 
-        <main className="flex-1 p-6 overflow-y-auto space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-1.5 text-xs mb-1 flex-wrap">
+        {/* Main Content */}
+        <main className="flex-1 p-3.5 sm:p-6 overflow-y-auto space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1 text-xs mb-1 flex-wrap">
                 <button
                   type="button"
                   onClick={() => {
                     setSection("my-drive");
                     setCurrentPrefix("");
                   }}
-                  className="font-semibold text-blue-600 hover:underline cursor-pointer"
+                  className="font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                 >
                   My Drive
                 </button>
                 {breadcrumbs.map((b) => (
-                  <span key={b.prefix} className="flex items-center gap-1.5">
+                  <span key={b.prefix} className="flex items-center gap-1">
                     <ChevronRight className="w-3.5 h-3.5 opacity-50" />
                     <button
                       type="button"
@@ -1497,7 +1755,7 @@ export default function R2DriveRoute() {
                 ))}
               </div>
 
-              <h1 className="text-2xl font-bold tracking-tight">
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight truncate">
                 {section === "trash"
                   ? "Trash"
                   : section === "starred"
@@ -1505,19 +1763,19 @@ export default function R2DriveRoute() {
                   : section === "storage"
                   ? "Storage"
                   : currentPrefix
-                  ? currentPrefix.split("/").pop()
+                  ? currentPrefix.replace(/\/+$/, "").split("/").pop()
                   : "My Drive"}
               </h1>
             </div>
 
-            <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
               {selectedKeys.length > 0 && section !== "trash" && (
                 <button
                   type="button"
                   onClick={handleBulkMoveToTrash}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 className="w-3.5 h-3.5" />
                   <span>Trash ({selectedKeys.length})</span>
                 </button>
               )}
@@ -1530,7 +1788,7 @@ export default function R2DriveRoute() {
                     setNewFolderName("New Folder");
                     setShowFolderModal(true);
                   }}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold shadow-sm cursor-pointer"
+                  className="astro-btn-primary inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer"
                 >
                   <FolderPlus className="w-4 h-4" />
                   <span>+ Folder</span>
@@ -1543,9 +1801,10 @@ export default function R2DriveRoute() {
                   onClick={() => setViewMode("grid")}
                   className={`p-1.5 rounded-lg cursor-pointer ${
                     viewMode === "grid"
-                      ? "bg-slate-200/80 dark:bg-slate-800"
+                      ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
                       : "opacity-60"
                   }`}
+                  aria-label="Grid view"
                 >
                   <LayoutGrid className="w-4 h-4" />
                 </button>
@@ -1554,9 +1813,10 @@ export default function R2DriveRoute() {
                   onClick={() => setViewMode("list")}
                   className={`p-1.5 rounded-lg cursor-pointer ${
                     viewMode === "list"
-                      ? "bg-slate-200/80 dark:bg-slate-800"
+                      ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
                       : "opacity-60"
                   }`}
+                  aria-label="List view"
                 >
                   <List className="w-4 h-4" />
                 </button>
@@ -1566,8 +1826,8 @@ export default function R2DriveRoute() {
 
           {section === "trash" ? (
             trashedItems.length === 0 ? (
-              <div className="py-20 flex flex-col items-center justify-center text-center space-y-2">
-                <Trash2 className="w-12 h-12 text-slate-400" />
+              <div className="py-16 flex flex-col items-center justify-center text-center space-y-2">
+                <Trash2 className="w-11 h-11 text-slate-400" />
                 <p className="text-sm font-semibold">Trash is empty</p>
               </div>
             ) : (
@@ -1575,7 +1835,7 @@ export default function R2DriveRoute() {
                 {trashedItems.map((item) => (
                   <div
                     key={item.key}
-                    className={`flex items-center justify-between gap-4 p-3.5 rounded-2xl border ${panelBg}`}
+                    className={`astro-card flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl ${panelBg}`}
                   >
                     <div className="min-w-0">
                       <p className="text-sm font-semibold truncate">{item.name}</p>
@@ -1606,14 +1866,14 @@ export default function R2DriveRoute() {
               </div>
             )
           ) : filteredFolders.length === 0 && filteredFiles.length === 0 ? (
-            <div className="py-20 flex flex-col items-center justify-center text-center space-y-3">
-              <div className="w-16 h-16 rounded-2xl bg-amber-400/20 flex items-center justify-center">
-                <Folder className="w-9 h-9 text-amber-500 fill-amber-400" />
+            <div className="py-16 flex flex-col items-center justify-center text-center space-y-3">
+              <div className="w-16 h-16 rounded-2xl bg-indigo-500/10 flex items-center justify-center">
+                <Folder className="w-8 h-8 text-indigo-500" />
               </div>
               <p className="text-sm font-semibold">This folder is empty</p>
               <p className={`text-xs max-w-sm ${subtleText}`}>
-                Kanda <strong>+ Folder</strong> ukore folder kuri R2 cyangwa{" "}
-                <strong>Upload</strong> wohereze amadosiye.
+                Tap <strong>+ Folder</strong> to create a folder or{" "}
+                <strong>Upload</strong> to send files to R2.
               </p>
             </div>
           ) : (
@@ -1622,7 +1882,7 @@ export default function R2DriveRoute() {
                 <div
                   className={
                     viewMode === "grid"
-                      ? "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"
+                      ? "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5"
                       : "space-y-2"
                   }
                 >
@@ -1633,7 +1893,7 @@ export default function R2DriveRoute() {
                     return (
                       <div
                         key={folder.prefix}
-                        className={`group relative rounded-2xl border p-4 transition hover:border-blue-500 ${panelBg} ${
+                        className={`astro-card astro-card-hover group relative rounded-2xl p-3.5 sm:p-4 ${panelBg} ${
                           viewMode === "list"
                             ? "flex items-center justify-between gap-3"
                             : "flex flex-col items-center justify-center aspect-square"
@@ -1650,7 +1910,7 @@ export default function R2DriveRoute() {
                           className={`p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer ${
                             viewMode === "list"
                               ? "order-2 shrink-0"
-                              : "absolute top-2.5 right-2.5"
+                              : "absolute top-2 right-2"
                           }`}
                           title="Folder options"
                         >
@@ -1662,7 +1922,7 @@ export default function R2DriveRoute() {
                             className={`z-30 w-44 rounded-xl border shadow-xl py-1.5 text-xs ${panelBg} ${
                               viewMode === "list"
                                 ? "absolute right-12 top-11"
-                                : "absolute right-3 top-11"
+                                : "absolute right-3 top-10"
                             }`}
                           >
                             <button
@@ -1673,7 +1933,7 @@ export default function R2DriveRoute() {
                               }}
                               className="w-full px-3.5 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-left font-medium"
                             >
-                              <Folder className="w-3.5 h-3.5 text-blue-600" />
+                              <Folder className="w-3.5 h-3.5 text-indigo-500" />
                               <span>Open Folder</span>
                             </button>
                             <button
@@ -1700,16 +1960,16 @@ export default function R2DriveRoute() {
                           }`}
                         >
                           <div
-                            className={`rounded-2xl bg-blue-600 text-white flex items-center justify-center group-hover:scale-105 transition shrink-0 ${
+                            className={`rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center group-hover:scale-105 transition shrink-0 ${
                               viewMode === "list"
                                 ? "w-10 h-10"
-                                : "w-12 h-12 mb-2.5"
+                                : "w-11 h-11 sm:w-12 sm:h-12 mb-2"
                             }`}
                           >
                             <Folder className="w-5 h-5" />
                           </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold truncate max-w-full">
+                          <div className="min-w-0 text-center sm:text-left">
+                            <p className="text-xs sm:text-sm font-semibold truncate max-w-full">
                               {folder.name}
                             </p>
                             <p className={`text-[11px] ${subtleText}`}>
@@ -1727,7 +1987,7 @@ export default function R2DriveRoute() {
                 <div
                   className={
                     viewMode === "grid"
-                      ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4"
+                      ? "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5"
                       : "space-y-2"
                   }
                 >
@@ -1739,9 +1999,9 @@ export default function R2DriveRoute() {
                     return (
                       <div
                         key={file.key}
-                        className={`relative rounded-2xl border p-3.5 transition hover:border-blue-500/60 ${panelBg} ${
+                        className={`astro-card astro-card-hover relative rounded-2xl p-3.5 ${panelBg} ${
                           isSelected
-                            ? "border-blue-600 ring-2 ring-blue-600/20"
+                            ? "border-indigo-500 ring-2 ring-indigo-500/20"
                             : ""
                         } ${
                           viewMode === "list"
@@ -1754,10 +2014,10 @@ export default function R2DriveRoute() {
                             <button
                               type="button"
                               onClick={() => toggleSelectKey(file.key)}
-                              className="text-slate-400 hover:text-blue-600 cursor-pointer shrink-0"
+                              className="text-slate-400 hover:text-indigo-500 cursor-pointer shrink-0"
                             >
                               {isSelected ? (
-                                <CheckSquare className="w-4 h-4 text-blue-600" />
+                                <CheckSquare className="w-4 h-4 text-indigo-500" />
                               ) : (
                                 <Square className="w-4 h-4" />
                               )}
@@ -1771,7 +2031,7 @@ export default function R2DriveRoute() {
                             </Link>
                             <Link to={watchPath} className="min-w-0 group">
                               <p
-                                className="text-xs font-semibold truncate group-hover:text-blue-600 transition"
+                                className="text-xs font-semibold truncate group-hover:text-indigo-500 transition"
                                 title={file.name}
                               >
                                 {file.name}
@@ -1817,7 +2077,7 @@ export default function R2DriveRoute() {
                             <Link
                               to={watchPath}
                               onClick={() => setOpenMenuKey(null)}
-                              className="w-full px-3 py-2 flex items-center gap-2.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 font-semibold"
+                              className="w-full px-3 py-2 flex items-center gap-2.5 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 font-semibold"
                             >
                               <PlayCircle className="w-3.5 h-3.5" />
                               <span>Watch</span>
@@ -1847,7 +2107,7 @@ export default function R2DriveRoute() {
                               className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-left"
                             >
                               <Share2 className="w-3.5 h-3.5" />
-                              <span>Share (Copy Link)</span>
+                              <span>Copy Watch Link</span>
                             </button>
                             <button
                               type="button"
@@ -1869,6 +2129,67 @@ export default function R2DriveRoute() {
         </main>
       </div>
 
+      {/* Mobile Bottom NavBar (Distinct from desktop sidebar) */}
+      <nav
+        aria-label="Mobile navigation"
+        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t px-2 py-1.5 grid grid-cols-4 gap-1 ${panelBg}`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setSection("my-drive");
+            setCurrentPrefix("");
+          }}
+          className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer ${
+            section === "my-drive"
+              ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : subtleText
+          }`}
+        >
+          <Home className="w-4 h-4 mb-0.5" />
+          <span>Drive</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSection("starred")}
+          className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer ${
+            section === "starred"
+              ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : subtleText
+          }`}
+        >
+          <Star className="w-4 h-4 mb-0.5" />
+          <span>Starred</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSection("storage")}
+          className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer ${
+            section === "storage"
+              ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : subtleText
+          }`}
+        >
+          <HardDrive className="w-4 h-4 mb-0.5" />
+          <span>Storage</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSection("trash")}
+          className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer ${
+            section === "trash"
+              ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-300"
+              : subtleText
+          }`}
+        >
+          <Trash2 className="w-4 h-4 mb-0.5" />
+          <span>Trash</span>
+        </button>
+      </nav>
+
       {/* Delete Folder Confirmation Modal */}
       {folderToDelete && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4">
@@ -1883,7 +2204,7 @@ export default function R2DriveRoute() {
                 <div>
                   <h2 className="text-base font-bold">Delete Folder</h2>
                   <p className={`text-xs ${subtleText}`}>
-                    Igikorwa kidasubirwaho kuri Cloudflare R2
+                    Permanent action on Cloudflare R2
                   </p>
                 </div>
               </div>
@@ -1916,8 +2237,8 @@ export default function R2DriveRoute() {
                 Prefix: {folderToDelete.prefix}
               </p>
               <p className="text-rose-600 dark:text-rose-400 font-medium pt-1">
-                Iyi folder n'amadosiye cyangwa ama-subfolders yose ayirimo
-                bizasibwa burundu kuri bucket files.
+                This folder and all files or subfolders inside it will be
+                permanently deleted.
               </p>
             </div>
 
@@ -1948,21 +2269,21 @@ export default function R2DriveRoute() {
         </div>
       )}
 
-      {/* Upload Files Drawer */}
+      {/* Upload Drawer with Per-Item & Queue Pause/Resume */}
       {showUploadPanel && (
-        <div className="fixed inset-0 z-50 bg-black/30 flex justify-start">
+        <div className="fixed inset-0 z-50 bg-black/40 flex justify-end sm:justify-start">
           <div
-            className={`w-full max-w-md h-full border-r shadow-2xl p-5 flex flex-col justify-between overflow-y-auto space-y-4 ${panelBg}`}
+            className={`w-full sm:max-w-md h-full border-r shadow-2xl p-4 sm:p-5 flex flex-col justify-between overflow-y-auto space-y-4 ${panelBg}`}
           >
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <Upload className="w-4 h-4 text-blue-600" />
+                  <Upload className="w-4 h-4 text-indigo-500" />
                   <h2 className="text-base font-bold">
-                    Upload Files
+                    Upload Center
                     {queue.length > 0 && (
                       <span className="ml-1.5 text-xs font-semibold text-slate-400">
-                        ({queue.length} • 2 icyarimwe)
+                        ({queue.length} • 2 parallel)
                       </span>
                     )}
                   </h2>
@@ -1983,11 +2304,7 @@ export default function R2DriveRoute() {
                 <select
                   value={uploadTargetFolder}
                   onChange={(e) => setUploadTargetFolder(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl border text-xs font-semibold outline-none ${
-                    darkMode
-                      ? "bg-slate-950 border-slate-800"
-                      : "bg-slate-50 border-slate-200"
-                  }`}
+                  className="astro-input w-full px-3 py-2 rounded-xl border text-xs font-semibold outline-none"
                 >
                   <option value="">My Drive (Root)</option>
                   {currentPrefix &&
@@ -2013,14 +2330,14 @@ export default function R2DriveRoute() {
                   setIsDragging(false);
                   addFilesToQueue(Array.from(e.dataTransfer.files || []));
                 }}
-                className={`rounded-2xl border-2 border-dashed p-6 text-center space-y-2.5 transition ${
+                className={`rounded-2xl border-2 border-dashed p-5 sm:p-6 text-center space-y-2.5 transition ${
                   isDragging
-                    ? "border-blue-600 bg-blue-50/60 dark:bg-blue-950/30"
+                    ? "border-indigo-500 bg-indigo-500/10"
                     : "border-slate-300 dark:border-slate-700"
                 }`}
               >
-                <div className="w-10 h-10 mx-auto rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
-                  <Upload className="w-5 h-5 text-slate-500" />
+                <div className="w-10 h-10 mx-auto rounded-full bg-indigo-500/10 flex items-center justify-center">
+                  <Upload className="w-5 h-5 text-indigo-500" />
                 </div>
                 <p className="text-xs font-medium">Drag files here or</p>
                 <input
@@ -2036,7 +2353,7 @@ export default function R2DriveRoute() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
+                  className="astro-btn-primary px-4 py-2 rounded-xl text-xs font-bold cursor-pointer"
                 >
                   Select Files
                 </button>
@@ -2050,6 +2367,12 @@ export default function R2DriveRoute() {
                 <div className="space-y-2.5">
                   {queue.map((item) => {
                     const watchTargetKey = item.uploadKey || item.publicUrl || "";
+                    const canPauseItem =
+                      item.status === "uploading" || item.status === "queued";
+                    const canResumeItem =
+                      !isUploadingQueue &&
+                      (item.status === "paused" || item.status === "error");
+
                     return (
                       <div
                         key={item.id}
@@ -2074,9 +2397,9 @@ export default function R2DriveRoute() {
                             </p>
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
                             {item.status === "uploading" && (
-                              <span className="px-2 py-0.5 rounded-full bg-blue-600/15 text-blue-600 text-[10px] font-bold">
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 text-[10px] font-bold">
                                 Uploading
                               </span>
                             )}
@@ -2086,14 +2409,38 @@ export default function R2DriveRoute() {
                               </span>
                             )}
                             {item.status === "done" && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-600/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold">
                                 <CheckCircle2 className="w-3.5 h-3.5" />
-                                Complete
+                                Done
                               </span>
                             )}
                             {item.status === "error" && (
                               <AlertCircle className="w-4 h-4 text-rose-600" />
                             )}
+
+                            {canPauseItem && (
+                              <button
+                                type="button"
+                                onClick={() => handlePauseSingleItem(item.id)}
+                                className="p-1 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
+                                title="Pause this file"
+                              >
+                                <Pause className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+
+                            {canResumeItem && (
+                              <button
+                                type="button"
+                                onClick={() => handleResumeSingleItem(item.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-bold cursor-pointer"
+                                title="Resume from saved point"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>Resume</span>
+                              </button>
+                            )}
+
                             {item.status === "done" && watchTargetKey && (
                               <>
                                 <Link
@@ -2111,10 +2458,11 @@ export default function R2DriveRoute() {
                                   className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
                                   title="Copy Watch Link"
                                 >
-                                  <Copy className="w-3.5 h-3.5 text-blue-600" />
+                                  <Copy className="w-3.5 h-3.5 text-indigo-500" />
                                 </button>
                               </>
                             )}
+
                             {!isUploadingQueue && item.status !== "uploading" && (
                               <button
                                 type="button"
@@ -2140,7 +2488,7 @@ export default function R2DriveRoute() {
                                 ? "bg-emerald-500"
                                 : item.status === "paused"
                                 ? "bg-amber-500"
-                                : "bg-blue-600"
+                                : "bg-indigo-600"
                             }`}
                             style={{ width: `${item.progress}%` }}
                           />
@@ -2177,7 +2525,7 @@ export default function R2DriveRoute() {
                     className="py-2.5 rounded-xl border border-amber-500/40 text-amber-600 dark:text-amber-400 text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5"
                   >
                     <Pause className="w-3.5 h-3.5" />
-                    <span>Pause</span>
+                    <span>Pause All</span>
                   </button>
                 ) : (
                   <button
@@ -2202,20 +2550,20 @@ export default function R2DriveRoute() {
                     )
                   }
                   onClick={handleStartQueueUpload}
-                  className="py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5"
+                  className="astro-btn-primary py-2.5 rounded-xl disabled:opacity-40 text-xs font-bold cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
                   {isUploadingQueue ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Uploading (2)...</span>
+                      <span>Uploading...</span>
                     </>
                   ) : queue.some((q) => q.status === "paused") ? (
                     <>
                       <Play className="w-3.5 h-3.5" />
-                      <span>Resume</span>
+                      <span>Resume All</span>
                     </>
                   ) : (
-                    <span>Upload</span>
+                    <span>Start Upload</span>
                   )}
                 </button>
               </div>
@@ -2224,6 +2572,7 @@ export default function R2DriveRoute() {
         </div>
       )}
 
+      {/* Create New Folder Modal */}
       {showFolderModal && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
           <form
@@ -2232,7 +2581,7 @@ export default function R2DriveRoute() {
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-blue-600/10 text-blue-600 flex items-center justify-center">
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
                   <FolderPlus className="w-4 h-4" />
                 </div>
                 <h2 className="text-base font-bold">Create New Folder</h2>
@@ -2262,9 +2611,7 @@ export default function R2DriveRoute() {
                 value={newFolderName}
                 onChange={(e) => setNewFolderName(e.target.value)}
                 placeholder="New Folder"
-                className={`w-full px-3.5 py-2.5 rounded-xl border-2 border-blue-600 text-sm font-medium outline-none transition ${
-                  darkMode ? "bg-slate-950" : "bg-white"
-                }`}
+                className="astro-input w-full px-3.5 py-2.5 rounded-xl border text-sm font-medium outline-none transition"
               />
             </div>
 
@@ -2279,9 +2626,9 @@ export default function R2DriveRoute() {
                 type="checkbox"
                 checked={enterFolderAfterCreate}
                 onChange={(e) => setEnterFolderAfterCreate(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
               />
-              <span>Hita uninjira muri iyi folder witegure upload</span>
+              <span>Enter folder immediately and open upload</span>
             </label>
 
             <div className="flex justify-end gap-2.5 pt-2">
@@ -2295,7 +2642,7 @@ export default function R2DriveRoute() {
               <button
                 type="submit"
                 disabled={creatingFolder}
-                className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition cursor-pointer inline-flex items-center gap-1.5"
+                className="astro-btn-primary px-5 py-2 rounded-xl disabled:opacity-50 text-xs font-bold shadow-sm transition cursor-pointer inline-flex items-center gap-1.5"
               >
                 {creatingFolder && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
