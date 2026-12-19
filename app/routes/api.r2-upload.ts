@@ -14,19 +14,26 @@ const R2_DEFAULTS = {
   bucket: "files",
   publicBaseUrl: "https://pub-c387041a822e4664b8dc01bcae9910c7.r2.dev",
   accessKeyId: "7b98c5de94b07a1e8a795dd705a9b9d1",
-  secretAccessKey:
-    "d2efaa02792b0ffdf253986bd0a0de864e37f8cc0284e2f96959624274b1c6b9",
 };
 
 function getR2() {
-  const accountId = process.env.R2_ACCOUNT_ID || R2_DEFAULTS.accountId;
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID || R2_DEFAULTS.accessKeyId;
-  const secretAccessKey =
-    process.env.R2_SECRET_ACCESS_KEY || R2_DEFAULTS.secretAccessKey;
-  const bucket = process.env.R2_BUCKET_NAME || R2_DEFAULTS.bucket;
+  const accountId = (
+    process.env.R2_ACCOUNT_ID ||
+    process.env.CLOUDFLARE_ACCOUNT_ID ||
+    R2_DEFAULTS.accountId
+  ).trim();
+  const accessKeyId = (
+    process.env.R2_ACCESS_KEY_ID || R2_DEFAULTS.accessKeyId
+  ).trim();
+  const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || "").trim();
+  const bucket = (
+    process.env.R2_BUCKET_NAME || R2_DEFAULTS.bucket
+  ).trim();
   const publicBase = (
     process.env.R2_PUBLIC_BASE_URL || R2_DEFAULTS.publicBaseUrl
-  ).replace(/\/+$/, "");
+  )
+    .trim()
+    .replace(/\/+$/, "");
 
   const client = new S3Client({
     region: "auto",
@@ -68,7 +75,7 @@ export async function action({ request }: ActionFunctionArgs) {
     const r2 = getR2();
     if (!r2.ok) {
       return Response.json(
-        { error: "R2 credentials ntizuzuye." },
+        { error: "R2 credentials ntizuzuye. Shyiramo R2_SECRET_ACCESS_KEY." },
         { status: 500 }
       );
     }
@@ -76,7 +83,6 @@ export async function action({ request }: ActionFunctionArgs) {
     const body = await request.json();
     const actionType = String(body.action || "sign");
 
-    // 1. Gutangiza Multipart Upload (amadosiye manini nka 1GB+)
     if (actionType === "multipart-create") {
       const safeName = sanitizeFileName(body.fileName || "video.mp4");
       const contentType = String(body.fileType || "application/octet-stream");
@@ -106,7 +112,6 @@ export async function action({ request }: ActionFunctionArgs) {
       });
     }
 
-    // 2. Gusaba presigned URL ya buri part (partNumber = 1..N)
     if (actionType === "multipart-part-url") {
       const key = String(body.key || "").replace(/^\/+/, "");
       const uploadId = String(body.uploadId || "");
@@ -133,7 +138,6 @@ export async function action({ request }: ActionFunctionArgs) {
       return Response.json({ ok: true, partUrl });
     }
 
-    // 3. Gusoza Multipart Upload igihe parts zose zirangiye
     if (actionType === "multipart-complete") {
       const key = String(body.key || "").replace(/^\/+/, "");
       const uploadId = String(body.uploadId || "");
@@ -174,7 +178,6 @@ export async function action({ request }: ActionFunctionArgs) {
       });
     }
 
-    // 4. Guhagarika Multipart Upload niba ibaye abort
     if (actionType === "multipart-abort") {
       const key = String(body.key || "").replace(/^\/+/, "");
       const uploadId = String(body.uploadId || "");
@@ -190,7 +193,6 @@ export async function action({ request }: ActionFunctionArgs) {
       return Response.json({ ok: true });
     }
 
-    // 5. Default: Presigned PUT URL y'amadosiye mato (< 25MB)
     const safeName = sanitizeFileName(body.fileName || "file");
     const contentType = String(body.fileType || "application/octet-stream");
     const folderPrefix = normalizePrefix(body.folderPrefix || "");
