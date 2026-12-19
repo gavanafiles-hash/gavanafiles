@@ -104,9 +104,10 @@ const MULTIPART_STATE_KEY = "rebanova_r2_multipart_resume_v1";
 
 const FILE_CONCURRENCY = 2;
 const PART_CONCURRENCY = 3;
-const PART_SIZE = 16 * 1024 * 1024; // 16 MB per part
-const MULTIPART_THRESHOLD = 25 * 1024 * 1024; // >= 25 MB uses resumable multipart upload
+const PART_SIZE = 16 * 1024 * 1024;
+const MULTIPART_THRESHOLD = 25 * 1024 * 1024;
 const MAX_PART_RETRIES = 5;
+const MAX_UPLOAD_MB = 4096;
 
 function formatBytes(bytes: number) {
   if (!bytes || bytes <= 0) return "0 B";
@@ -194,20 +195,17 @@ export default function R2DriveRoute() {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const pauseAllRef = useRef(false);
-  const pausedItemIdsRef = useRef<Set<string>>(new Set());
-  const activeXhrsByItemRef = useRef>>(
-    new Map()
-  );
+  const pauseAllRef = useRef<boolean>(false);
+  const pausedIdsRef = useRef<string[]>([]);
+  const xhrTableRef = useRef<Record<string, XMLHttpRequest[]>>({});
   const queueRef = useRef<UploadQueueItem[]>([]);
-  const isUploadingRef = useRef(false);
+  const isUploadingRef = useRef<boolean>(false);
 
   const [authChecked, setAuthChecked] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
 
-  // Clean light Astro UI by default on mobile & desktop
   const [darkMode, setDarkMode] = useState(false);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [section, setSection] = useState<NavSection>("my-drive");
@@ -228,21 +226,18 @@ export default function R2DriveRoute() {
   const [errorBanner, setErrorBanner] = useState("");
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
-  // Create New Folder modal
   const [showFolderModal, setShowFolderModal] = useState(false);
   const [newFolderName, setNewFolderName] = useState("New Folder");
   const [enterFolderAfterCreate, setEnterFolderAfterCreate] = useState(true);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [folderError, setFolderError] = useState("");
 
-  // Delete Folder confirmation modal
   const [folderToDelete, setFolderToDelete] = useState<DriveFolder | null>(
     null
   );
   const [deletingFolder, setDeletingFolder] = useState(false);
   const [deleteFolderError, setDeleteFolderError] = useState("");
 
-  // Upload Files panel/drawer
   const [showUploadPanel, setShowUploadPanel] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadTargetFolder, setUploadTargetFolder] = useState("");
@@ -288,39 +283,46 @@ export default function R2DriveRoute() {
     }
   }, []);
 
-  const registerXhrForItem = (itemId: string, xhr: XMLHttpRequest) => {
-    let set = activeXhrsByItemRef.current.get(itemId);
-    if (!set) {
-      set = new Set();
-      activeXhrsByItemRef.current.set(itemId, set);
+  const attachXhr = (itemId: string, xhr: XMLHttpRequest) => {
+    const table = xhrTableRef.current;
+    if (!table) return;
+    if (!Array.isArray(table[itemId])) {
+      table[itemId] = [];
     }
-    set.add(xhr);
+    table[itemId].push(xhr);
   };
 
-  const unregisterXhrForItem = (itemId: string, xhr: XMLHttpRequest) => {
-    const set = activeXhrsByItemRef.current.get(itemId);
-    if (!set) return;
-    set.delete(xhr);
-    if (set.size === 0) {
-      activeXhrsByItemRef.current.delete(itemId);
+  const detachXhr = (itemId: string, xhr: XMLHttpRequest) => {
+    const table = xhrTableRef.current;
+    if (!table || !Array.isArray(table[itemId])) return;
+    table[itemId] = table[itemId].filter((item) => item !== xhr);
+    if (table[itemId].length === 0) {
+      delete table[itemId];
     }
   };
 
-  const abortItemXhrs = (itemId: string) => {
-    const set = activeXhrsByItemRef.current.get(itemId);
-    if (!set) return;
-    for (const xhr of Array.from(set)) {
+  const abortXhrsFor = (itemId: string) => {
+    const table = xhrTableRef.current;
+    if (!table || !Array.isArray(table[itemId])) return;
+    const list = [...table[itemId]];
+    delete table[itemId];
+    for (const xhr of list) {
       try {
         xhr.abort();
       } catch {
-        // ignore abort errors
+        // ignore abort error
       }
     }
-    activeXhrsByItemRef.current.delete(itemId);
   };
 
-  const isItemPaused = (itemId: string) => {
-    return pauseAllRef.current || pausedItemIdsRef.current.has(itemId) || !navigator.onLine;
+  const isPausedNow = (itemId: string) => {
+    const offline = typeof navigator !== "undefined" && !navigator.onLine;
+    return (
+      Boolean(pauseAllRef.current) ||
+      offline ||
+      (Array.isArray(pausedIdsRef.current) &&
+        pausedIdsRef.current.includes(itemId))
+    );
   };
 
   const sendPartXhr = (
@@ -330,28 +332,31 @@ export default function R2DriveRoute() {
     onChunkProgress: (loadedInPart: number) => void
   ): Promise<string> => {
     return new Promise((resolve, reject) => {
-      if (isItemPaused(itemId)) {
+      if (isPausedNow(itemId)) {
         reject(new Error("PAUSED_OFFLINE"));
         return;
       }
 
       const xhr = new XMLHttpRequest();
       xhr.open("PUT", partUrl, true);
-      registerXhrForItem(itemId, xhr);
+      attachXhr(itemId, xhr);
 
-      const cleanup = () => {
-        unregisterXhrForItem(itemId, xhr);
+      let doneFlag = false;
+      const finish = (cb: () => void) => {
+        if (doneFlag) return;
+        doneFlag = true;
+        detachXhr(itemId, xhr);
+        cb();
       };
 
       xhr.upload.onprogress = (event) => {
-        if (isItemPaused(itemId)) {
-          cleanup();
+        if (isPausedNow(itemId)) {
           try {
             xhr.abort();
           } catch {
             // ignore
           }
-          reject(new Error("PAUSED_OFFLINE"));
+          finish(() => reject(new Error("PAUSED_OFFLINE")));
           return;
         }
         if (event.lengthComputable) {
@@ -360,9 +365,8 @@ export default function R2DriveRoute() {
       };
 
       xhr.onload = () => {
-        cleanup();
-        if (isItemPaused(itemId)) {
-          reject(new Error("PAUSED_OFFLINE"));
+        if (isPausedNow(itemId)) {
+          finish(() => reject(new Error("PAUSED_OFFLINE")));
           return;
         }
         if (xhr.status >= 200 && xhr.status < 300) {
@@ -370,23 +374,22 @@ export default function R2DriveRoute() {
             xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
           const cleanEtag = rawEtag.replace(/^"+|"+$/g, "");
           onChunkProgress(chunk.size);
-          resolve(cleanEtag || `part-${Date.now()}`);
+          finish(() => resolve(cleanEtag || `part-${Date.now()}`));
         } else {
-          reject(new Error(`Part upload yanze (HTTP ${xhr.status}).`));
+          finish(() =>
+            reject(new Error(`Part upload yanze (HTTP ${xhr.status}).`))
+          );
         }
       };
 
-      xhr.onerror = () => {
-        cleanup();
-        reject(new Error("PAUSED_OFFLINE"));
-      };
+      xhr.onerror = () => finish(() => reject(new Error("PAUSED_OFFLINE")));
+      xhr.onabort = () => finish(() => reject(new Error("PAUSED_OFFLINE")));
 
-      xhr.onabort = () => {
-        cleanup();
-        reject(new Error("PAUSED_OFFLINE"));
-      };
-
-      xhr.send(chunk);
+      try {
+        xhr.send(chunk);
+      } catch {
+        finish(() => reject(new Error("PAUSED_OFFLINE")));
+      }
     });
   };
 
@@ -397,7 +400,7 @@ export default function R2DriveRoute() {
     onProgress: (loaded: number) => void
   ): Promise<void> => {
     return new Promise((resolve, reject) => {
-      if (isItemPaused(itemId)) {
+      if (isPausedNow(itemId)) {
         reject(new Error("PAUSED_OFFLINE"));
         return;
       }
@@ -407,21 +410,24 @@ export default function R2DriveRoute() {
       if (file.type) {
         xhr.setRequestHeader("Content-Type", file.type);
       }
-      registerXhrForItem(itemId, xhr);
+      attachXhr(itemId, xhr);
 
-      const cleanup = () => {
-        unregisterXhrForItem(itemId, xhr);
+      let doneFlag = false;
+      const finish = (cb: () => void) => {
+        if (doneFlag) return;
+        doneFlag = true;
+        detachXhr(itemId, xhr);
+        cb();
       };
 
       xhr.upload.onprogress = (event) => {
-        if (isItemPaused(itemId)) {
-          cleanup();
+        if (isPausedNow(itemId)) {
           try {
             xhr.abort();
           } catch {
             // ignore
           }
-          reject(new Error("PAUSED_OFFLINE"));
+          finish(() => reject(new Error("PAUSED_OFFLINE")));
           return;
         }
         if (event.lengthComputable) {
@@ -430,30 +436,28 @@ export default function R2DriveRoute() {
       };
 
       xhr.onload = () => {
-        cleanup();
-        if (isItemPaused(itemId)) {
-          reject(new Error("PAUSED_OFFLINE"));
+        if (isPausedNow(itemId)) {
+          finish(() => reject(new Error("PAUSED_OFFLINE")));
           return;
         }
         if (xhr.status >= 200 && xhr.status < 300) {
           onProgress(file.size);
-          resolve();
+          finish(() => resolve());
         } else {
-          reject(new Error(`Upload yanze (HTTP ${xhr.status}).`));
+          finish(() =>
+            reject(new Error(`Upload yanze (HTTP ${xhr.status}).`))
+          );
         }
       };
 
-      xhr.onerror = () => {
-        cleanup();
-        reject(new Error("PAUSED_OFFLINE"));
-      };
+      xhr.onerror = () => finish(() => reject(new Error("PAUSED_OFFLINE")));
+      xhr.onabort = () => finish(() => reject(new Error("PAUSED_OFFLINE")));
 
-      xhr.onabort = () => {
-        cleanup();
-        reject(new Error("PAUSED_OFFLINE"));
-      };
-
-      xhr.send(file);
+      try {
+        xhr.send(file);
+      } catch {
+        finish(() => reject(new Error("PAUSED_OFFLINE")));
+      }
     });
   };
 
@@ -673,7 +677,7 @@ export default function R2DriveRoute() {
 
   const uploadSingleQueueItem = async (targetItem: UploadQueueItem) => {
     const id = targetItem.id;
-    pausedItemIdsRef.current.delete(id);
+    pausedIdsRef.current = pausedIdsRef.current.filter((x) => x !== id);
 
     const latestFromRef = queueRef.current.find((q) => q.id === id);
     const currentItem = latestFromRef || targetItem;
@@ -681,16 +685,31 @@ export default function R2DriveRoute() {
     const totalSize = Math.max(1, file.size || 0);
     const fingerprint = getResumeFingerprint(file, currentItem.targetFolder);
 
-    if (isItemPaused(id)) {
+    if (MAX_UPLOAD_MB > 0 && file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.id === id
+            ? {
+                ...q,
+                status: "error",
+                loadedBytes: 0,
+                progress: 0,
+                error: `File exceeds ${MAX_UPLOAD_MB} MB limit.`,
+              }
+            : q
+        )
+      );
+      return;
+    }
+
+    if (isPausedNow(id)) {
       setQueue((prev) =>
         prev.map((q) =>
           q.id === id
             ? {
                 ...q,
                 status: "paused",
-                error: !navigator.onLine
-                  ? "Offline — paused where it stopped."
-                  : "Paused — click Resume to continue.",
+                error: "Paused — click Resume to continue.",
               }
             : q
         )
@@ -826,7 +845,7 @@ export default function R2DriveRoute() {
 
         const runPartWorker = async () => {
           while (partCursor < pendingPartNumbers.length) {
-            if (isItemPaused(id)) {
+            if (isPausedNow(id)) {
               throw new Error("PAUSED_OFFLINE");
             }
             const partNumber = pendingPartNumbers[partCursor++];
@@ -840,7 +859,7 @@ export default function R2DriveRoute() {
             let attempt = 0;
 
             while (attempt < MAX_PART_RETRIES) {
-              if (isItemPaused(id)) {
+              if (isPausedNow(id)) {
                 throw new Error("PAUSED_OFFLINE");
               }
               attempt += 1;
@@ -874,7 +893,7 @@ export default function R2DriveRoute() {
                 partActiveLoaded.delete(partNumber);
                 persistProgress();
 
-                if (partErr?.message === "PAUSED_OFFLINE" || isItemPaused(id)) {
+                if (partErr?.message === "PAUSED_OFFLINE" || isPausedNow(id)) {
                   throw new Error("PAUSED_OFFLINE");
                 }
                 if (attempt >= MAX_PART_RETRIES) {
@@ -978,7 +997,7 @@ export default function R2DriveRoute() {
         )
       );
     } catch (err: any) {
-      abortItemXhrs(id);
+      abortXhrsFor(id);
       const savedCompletedBytes =
         (queueRef.current.find((q) => q.id === id)?.completedParts?.length ||
           0) * PART_SIZE;
@@ -988,7 +1007,7 @@ export default function R2DriveRoute() {
           ? Math.min(100, Math.round((clampedSaved / file.size) * 100))
           : 0;
 
-      if (err?.message === "PAUSED_OFFLINE" || isItemPaused(id)) {
+      if (err?.message === "PAUSED_OFFLINE" || isPausedNow(id)) {
         setQueue((prev) =>
           prev.map((q) =>
             q.id === id
@@ -998,9 +1017,7 @@ export default function R2DriveRoute() {
                   loadedBytes:
                     file.size >= MULTIPART_THRESHOLD ? clampedSaved : 0,
                   progress: file.size >= MULTIPART_THRESHOLD ? clampedPct : 0,
-                  error: !navigator.onLine
-                    ? "Offline — paused at saved checkpoint."
-                    : "Paused — click Resume to continue.",
+                  error: "Paused — click Resume to continue.",
                 }
               : q
           )
@@ -1030,7 +1047,7 @@ export default function R2DriveRoute() {
     setErrorBanner("");
 
     const candidateIds =
-      specificIds && specificIds.length > 0
+      Array.isArray(specificIds) && specificIds.length > 0
         ? specificIds
         : queueRef.current
             .filter(
@@ -1041,9 +1058,9 @@ export default function R2DriveRoute() {
             )
             .map((item) => item.id);
 
-    for (const cid of candidateIds) {
-      pausedItemIdsRef.current.delete(cid);
-    }
+    pausedIdsRef.current = pausedIdsRef.current.filter(
+      (id) => !candidateIds.includes(id)
+    );
 
     let cursor = 0;
 
@@ -1051,24 +1068,26 @@ export default function R2DriveRoute() {
       while (!pauseAllRef.current && navigator.onLine) {
         const nextId = candidateIds[cursor++];
         if (!nextId) break;
-        if (pausedItemIdsRef.current.has(nextId)) continue;
+        if (pausedIdsRef.current.includes(nextId)) continue;
         const latestItem = queueRef.current.find((q) => q.id === nextId);
         if (!latestItem || latestItem.status === "done") continue;
         await uploadSingleQueueItem(latestItem);
       }
     };
 
-    await Promise.all(
-      Array.from(
-        {
-          length: Math.min(FILE_CONCURRENCY, Math.max(1, candidateIds.length)),
-        },
-        () => worker()
-      )
-    );
-
-    setIsUploadingQueue(false);
-    isUploadingRef.current = false;
+    try {
+      await Promise.all(
+        Array.from(
+          {
+            length: Math.min(FILE_CONCURRENCY, Math.max(1, candidateIds.length)),
+          },
+          () => worker()
+        )
+      );
+    } finally {
+      setIsUploadingQueue(false);
+      isUploadingRef.current = false;
+    }
 
     if (!navigator.onLine) {
       setQueue((prev) =>
@@ -1082,7 +1101,7 @@ export default function R2DriveRoute() {
             : q
         )
       );
-      showToast("Offline — upload paused at saved point.");
+      showToast("Offline — upload paused.");
       return;
     }
 
@@ -1099,8 +1118,10 @@ export default function R2DriveRoute() {
   };
 
   const handlePauseSingleItem = (itemId: string) => {
-    pausedItemIdsRef.current.add(itemId);
-    abortItemXhrs(itemId);
+    if (!pausedIdsRef.current.includes(itemId)) {
+      pausedIdsRef.current.push(itemId);
+    }
+    abortXhrsFor(itemId);
 
     const target = queueRef.current.find((q) => q.id === itemId);
     const savedBytes =
@@ -1132,7 +1153,7 @@ export default function R2DriveRoute() {
   };
 
   const handleResumeSingleItem = async (itemId: string) => {
-    pausedItemIdsRef.current.delete(itemId);
+    pausedIdsRef.current = pausedIdsRef.current.filter((id) => id !== itemId);
     pauseAllRef.current = false;
     setQueue((prev) =>
       prev.map((q) =>
@@ -1150,8 +1171,10 @@ export default function R2DriveRoute() {
     pauseAllRef.current = true;
     for (const item of queueRef.current) {
       if (item.status === "uploading" || item.status === "queued") {
-        pausedItemIdsRef.current.add(item.id);
-        abortItemXhrs(item.id);
+        if (!pausedIdsRef.current.includes(item.id)) {
+          pausedIdsRef.current.push(item.id);
+        }
+        abortXhrsFor(item.id);
       }
     }
 
@@ -1187,7 +1210,7 @@ export default function R2DriveRoute() {
       pauseAllRef.current = true;
       for (const item of queueRef.current) {
         if (item.status === "uploading" || item.status === "queued") {
-          abortItemXhrs(item.id);
+          abortXhrsFor(item.id);
         }
       }
       setQueue((prev) =>
@@ -1399,7 +1422,6 @@ export default function R2DriveRoute() {
 
   return (
     <div className={`min-h-screen flex flex-col pb-16 md:pb-0 ${shellBg}`}>
-      {/* Distinct Astro Top Navbar — clean & non-crowded on mobile & desktop */}
       <header
         className={`sticky top-0 z-30 border-b px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 ${panelBg}`}
       >
@@ -1438,7 +1460,6 @@ export default function R2DriveRoute() {
           </Link>
         </div>
 
-        {/* Desktop Search Pill */}
         <div className="hidden md:block flex-1 max-w-md mx-3">
           <div className="relative">
             <Search
@@ -1449,12 +1470,11 @@ export default function R2DriveRoute() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search R2 files & folders..."
-              className={`astro-input w-full pl-10 pr-4 py-2 rounded-2xl border text-xs sm:text-sm outline-none transition`}
+              className="astro-input w-full pl-10 pr-4 py-2 rounded-2xl border text-xs sm:text-sm outline-none transition"
             />
           </div>
         </div>
 
-        {/* Compact Action Cluster */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
@@ -1463,8 +1483,10 @@ export default function R2DriveRoute() {
           >
             <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             <span>Upload</span>
-            {queue.some((q) => q.status === "uploading" || q.status === "paused") && (
-              <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-[10px]">
+            {queue.some(
+              (q) => q.status === "uploading" || q.status === "paused"
+            ) && (
+              <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px]">
                 {overallProgress}%
               </span>
             )}
@@ -1500,7 +1522,6 @@ export default function R2DriveRoute() {
         </div>
       </header>
 
-      {/* Mobile Search Bar Row */}
       <div className={`md:hidden px-3 py-2 border-b ${panelBg}`}>
         <div className="relative">
           <Search
@@ -1545,10 +1566,11 @@ export default function R2DriveRoute() {
       )}
 
       <div className="flex-1 flex min-h-0 relative">
-        {/* Mobile Folder Drawer */}
         {mobileMenuOpen && (
           <div className="fixed inset-0 z-40 md:hidden bg-black/45 flex">
-            <div className={`w-72 max-w-[82vw] h-full border-r p-4 flex flex-col justify-between space-y-4 overflow-y-auto ${panelBg}`}>
+            <div
+              className={`w-72 max-w-[82vw] h-full border-r p-4 flex flex-col justify-between space-y-4 overflow-y-auto ${panelBg}`}
+            >
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-bold">Astro Folders</span>
@@ -1608,7 +1630,6 @@ export default function R2DriveRoute() {
           </div>
         )}
 
-        {/* Desktop Sidebar */}
         <aside
           className={`hidden md:flex w-64 border-r p-3.5 flex-col justify-between shrink-0 ${panelBg}`}
         >
@@ -1723,7 +1744,6 @@ export default function R2DriveRoute() {
           </div>
         </aside>
 
-        {/* Main Content */}
         <main className="flex-1 p-3.5 sm:p-6 overflow-y-auto space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="min-w-0">
@@ -2129,7 +2149,6 @@ export default function R2DriveRoute() {
         </main>
       </div>
 
-      {/* Mobile Bottom NavBar (Distinct from desktop sidebar) */}
       <nav
         aria-label="Mobile navigation"
         className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t px-2 py-1.5 grid grid-cols-4 gap-1 ${panelBg}`}
@@ -2190,7 +2209,6 @@ export default function R2DriveRoute() {
         </button>
       </nav>
 
-      {/* Delete Folder Confirmation Modal */}
       {folderToDelete && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-4">
           <div
@@ -2269,7 +2287,6 @@ export default function R2DriveRoute() {
         </div>
       )}
 
-      {/* Upload Drawer with Per-Item & Queue Pause/Resume */}
       {showUploadPanel && (
         <div className="fixed inset-0 z-50 bg-black/40 flex justify-end sm:justify-start">
           <div
@@ -2572,7 +2589,6 @@ export default function R2DriveRoute() {
         </div>
       )}
 
-      {/* Create New Folder Modal */}
       {showFolderModal && (
         <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px] flex items-center justify-center p-4">
           <form
